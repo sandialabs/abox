@@ -1,22 +1,21 @@
 package doctor
 
 import (
-	"context"
 	"fmt"
 	"strings"
-	"sync"
 
-	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
-	"github.com/sandialabs/abox/internal/dnsfilter"
-	"github.com/sandialabs/abox/internal/httpfilter"
-	"github.com/sandialabs/abox/internal/instance"
+	"github.com/sandialabs/abox/pkg/cmd/factory"
+	"github.com/sandialabs/abox/pkg/cmdutil"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 )
 
-// tuiModel is the Bubbletea model for the doctor TUI.
+// tuiModel is the Bubbletea model for the doctor TUI. It runs the same check
+// registry as the plain runner (see registry.go), one phase per tea.Cmd; the
+// shared runState is only ever mutated by the single in-flight phase command,
+// so the pointer in the model is race-free.
 type tuiModel struct {
 	instanceName string
 	diagramState *DiagramState
@@ -25,77 +24,36 @@ type tuiModel struct {
 	done         bool
 	err          error
 
-	// Loaded instance data (set once in phase 1)
-	inst      *config.Instance
-	paths     *config.Paths
-	vmIP      string
-	vmRunning bool
-	sshWorks  bool
-
-	// For tracking filter results
-	dnsResult  CheckResult
-	httpResult CheckResult
-
-	// Security info for display
-	securityMode   string
-	nwfilterExists bool
+	st *runState
 }
 
-// phase1ResultMsg contains all results from phase 1.
-type phase1ResultMsg struct {
-	inst      *config.Instance
-	paths     *config.Paths
-	vmIP      string
-	vmRunning bool
-	results   []CheckResult
-	err       error
-}
-
-// phase2ResultMsg contains all results from phase 2.
-type phase2ResultMsg struct {
-	dnsResult    CheckResult
-	httpResult   CheckResult
-	dnsUpstream  CheckResult
-	httpUpstream CheckResult
-	// Include data needed for phase 3
-	inst      *config.Instance
-	paths     *config.Paths
-	vmIP      string
-	vmRunning bool
-}
-
-// phase3ResultMsg contains all results from phase 3.
-type phase3ResultMsg struct {
-	sshResult CheckResult
-	sshWorks  bool
-	// Pass through from phase 2 for phase 4
-	dnsResult  CheckResult
-	httpResult CheckResult
-	inst       *config.Instance
-	paths      *config.Paths
-	vmIP       string
-}
-
-// phase4ResultMsg contains all results from phase 4.
-type phase4ResultMsg struct {
-	results        []CheckResult
-	securityMode   string
-	nwfilterExists bool
+// phaseDoneMsg carries one completed phase's results.
+type phaseDoneMsg struct {
+	phase   int
+	results []CheckResult
 }
 
 // newTuiModel creates a new TUI model.
-func newTuiModel(instanceName string) tuiModel {
+func newTuiModel(f *factory.Factory, instanceName string) tuiModel {
 	return tuiModel{
 		instanceName: instanceName,
 		diagramState: NewDiagramState(),
 		results:      []CheckResult{},
-		phase:        0,
+		st:           newRunState(f, instanceName),
+		phase:        phaseHost,
 	}
 }
 
 // Init starts the first phase of checks.
 func (m tuiModel) Init() tea.Cmd {
-	return m.runPhase1()
+	return runPhaseCmd(m.st, phaseHost)
+}
+
+// runPhaseCmd runs one registry phase in the background.
+func runPhaseCmd(st *runState, phase int) tea.Cmd {
+	return func() tea.Msg {
+		return phaseDoneMsg{phase: phase, results: runPhase(st, phase)}
+	}
 }
 
 // Update handles messages and updates the model.
@@ -110,53 +68,20 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 
-	case phase1ResultMsg:
-		if msg.err != nil {
-			m.err = msg.err
+	case phaseDoneMsg:
+		m.results = append(m.results, msg.results...)
+		for _, r := range msg.results {
+			m.updateDiagramStateByName(r.Name, r)
+		}
+		if m.st.aborted {
+			m.err = m.st.loadErr
 			m.done = true
 			return m, tea.Quit
 		}
-		m.inst = msg.inst
-		m.paths = msg.paths
-		m.vmIP = msg.vmIP
-		m.vmRunning = msg.vmRunning
-		m.results = append(m.results, msg.results...)
-		for _, r := range msg.results {
-			m.updateDiagramStateByName(r.Name, r)
+		if msg.phase < lastPhase {
+			m.phase = msg.phase + 1
+			return m, runPhaseCmd(m.st, msg.phase+1)
 		}
-		m.phase = 2
-		// Pass data through the message, not the model
-		return m, runPhase2Cmd(m.instanceName, msg.inst, msg.paths, msg.vmIP, msg.vmRunning)
-
-	case phase2ResultMsg:
-		m.dnsResult = msg.dnsResult
-		m.httpResult = msg.httpResult
-		m.results = append(m.results, msg.dnsResult, msg.httpResult, msg.dnsUpstream, msg.httpUpstream)
-		m.updateDiagramStateByID(CheckDNSFilter, msg.dnsResult)
-		m.updateDiagramStateByID(CheckHTTPFilter, msg.httpResult)
-		m.updateDiagramStateByID(CheckDNSUpstream, msg.dnsUpstream)
-		m.updateDiagramStateByID(CheckHTTPUpstream, msg.httpUpstream)
-		m.phase = 3
-		// Pass data through the message, including dnsResult/httpResult for phase 4
-		return m, runPhase3Cmd(msg.inst, msg.paths, msg.vmIP, msg.vmRunning, msg.dnsResult, msg.httpResult)
-
-	case phase3ResultMsg:
-		m.sshWorks = msg.sshWorks
-		m.dnsResult = msg.dnsResult
-		m.httpResult = msg.httpResult
-		m.results = append(m.results, msg.sshResult)
-		m.updateDiagramStateByID(CheckSSH, msg.sshResult)
-		m.phase = 4
-		// Pass data through the message
-		return m, runPhase4Cmd(msg.inst, msg.paths, msg.vmIP, msg.sshWorks, msg.dnsResult, msg.httpResult)
-
-	case phase4ResultMsg:
-		m.results = append(m.results, msg.results...)
-		for _, r := range msg.results {
-			m.updateDiagramStateByName(r.Name, r)
-		}
-		m.securityMode = msg.securityMode
-		m.nwfilterExists = msg.nwfilterExists
 		m.done = true
 		return m, nil
 	}
@@ -168,18 +93,14 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m tuiModel) View() tea.View {
 	var sb strings.Builder
 
-	// Render the diagram with security mode
-	secMode := m.securityMode
-	if secMode == "" {
-		secMode = "..."
-	}
-	sb.WriteString(RenderDiagram(m.diagramState, m.instanceName, secMode))
+	sb.WriteString(RenderDiagram(m.diagramState, m.instanceName, "filtered"))
 	sb.WriteString("\n")
 
 	// Show current phase
-	phases := []string{"", "Host Checks", "Filter Services", "VM Connectivity", "In-VM Network"}
-	if m.phase > 0 && m.phase < len(phases) {
-		fmt.Fprintf(&sb, "Running: %s...\n", phases[m.phase])
+	if !m.done {
+		if title, ok := phaseTitles[m.phase]; ok {
+			fmt.Fprintf(&sb, "Running: %s...\n", title)
+		}
 	}
 
 	// Show any errors
@@ -205,10 +126,15 @@ func (m tuiModel) View() tea.View {
 }
 
 func (m *tuiModel) updateDiagramStateByID(checkID CheckID, result CheckResult) {
-	status := StatusOK
-	if result.Skipped {
+	var status DiagramStatus
+	switch kind(result) {
+	case kindSkip:
 		status = StatusSkip
-	} else if !result.Passed {
+	case kindPass:
+		status = StatusOK
+	case kindWarn:
+		status = StatusWarn
+	case kindFail:
 		status = StatusFail
 	}
 
@@ -247,6 +173,10 @@ func (m *tuiModel) updateDiagramStateByID(checkID CheckID, result CheckResult) {
 		m.diagramState.DNSConfig = status
 	case CheckHTTPUpstream:
 		m.diagramState.HTTPUpstream = status
+	case CheckEgress:
+		// Fed by both egress checks (defined + enforced): keep the worse result
+		// so a passing "defined" cannot paint over a failed "enforced".
+		m.diagramState.Egress = worseStatus(m.diagramState.Egress, status)
 	}
 }
 
@@ -257,319 +187,94 @@ func (m *tuiModel) updateDiagramStateByName(name string, result CheckResult) {
 }
 
 func (m tuiModel) renderSummary() string {
-	passed, failed, skipped := CountResults(m.results)
+	passed, failed, warned, skipped := CountResults(m.results)
 
 	okStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
 	failStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
-
-	if failed == 0 {
-		return okStyle.Render("All checks passed.")
-	}
+	warnStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("11"))
 
 	var sb strings.Builder
-	sb.WriteString(failStyle.Render(fmt.Sprintf("%d check(s) failed", failed)))
-	fmt.Fprintf(&sb, ", %d passed", passed)
-	if skipped > 0 {
-		fmt.Fprintf(&sb, ", %d skipped", skipped)
-	}
-	sb.WriteString(".\n\n")
-
-	// Show failed checks with hints
-	sb.WriteString("Failed checks:\n")
-	for _, r := range m.results {
-		if !r.Skipped && !r.Passed {
-			fmt.Fprintf(&sb, "  - %s", r.Name)
-			if r.Details != "" {
-				fmt.Fprintf(&sb, ": %s", r.Details)
-			}
-			sb.WriteString("\n")
-			if r.Hint != "" {
-				fmt.Fprintf(&sb, "    Hint: %s\n", r.Hint)
-			}
+	if failed == 0 {
+		if warned > 0 {
+			sb.WriteString(okStyle.Render("All checks passed") + warnStyle.Render(fmt.Sprintf(", %d warning(s).", warned)))
+			sb.WriteString("\n\n")
+		} else {
+			return okStyle.Render("All checks passed.")
 		}
+	} else {
+		sb.WriteString(failStyle.Render(fmt.Sprintf("%d check(s) failed", failed)))
+		fmt.Fprintf(&sb, ", %d passed", passed)
+		if warned > 0 {
+			fmt.Fprintf(&sb, ", %d warning(s)", warned)
+		}
+		if skipped > 0 {
+			fmt.Fprintf(&sb, ", %d skipped", skipped)
+		}
+		sb.WriteString(".\n\n")
+
+		sb.WriteString("Failed checks:\n")
+		m.writeResultList(&sb, kindFail)
+	}
+
+	if warned > 0 {
+		sb.WriteString("Warnings:\n")
+		m.writeResultList(&sb, kindWarn)
 	}
 
 	return sb.String()
 }
 
-// Phase 1: Host Checks
-func (m tuiModel) runPhase1() tea.Cmd {
-	instanceName := m.instanceName
-	return func() tea.Msg {
-		var results []CheckResult
-
-		// Check 1: Instance configuration
-		inst, paths, err := instance.LoadRequired(instanceName)
-		result := CheckResult{Name: CheckNameConfig}
-		if err != nil {
-			result.Passed = false
-			result.Details = err.Error()
-			result.Hint = "Check that the instance exists with 'abox list'"
-			results = append(results, result)
-			return phase1ResultMsg{err: fmt.Errorf("instance %q not found", instanceName), results: results}
+// writeResultList appends the results of one kind with details and hints.
+func (m tuiModel) writeResultList(sb *strings.Builder, k resultKind) {
+	for _, r := range m.results {
+		if kind(r) != k {
+			continue
 		}
-		result.Passed = true
-		results = append(results, result)
-
-		// Get the backend for this instance
-		be, err := backend.ForInstance(inst)
-		if err != nil {
-			// Fall back to auto-detect
-			be, err = backend.AutoDetect()
-			if err != nil {
-				results = append(results, CheckResult{
-					Name:    "Backend available",
-					Passed:  false,
-					Details: err.Error(),
-					Hint:    "Ensure a supported virtualization backend is available",
-				})
-				return phase1ResultMsg{err: err, results: results}
-			}
+		fmt.Fprintf(sb, "  - %s", r.Name)
+		if r.Details != "" {
+			fmt.Fprintf(sb, ": %s", r.Details)
 		}
-
-		// Check 2: VM running
-		state := be.VM().State(instanceName)
-		vmResult := CheckResult{Name: CheckNameVMRunning}
-		vmRunning := false
-		if state == backend.VMStateRunning {
-			vmResult.Passed = true
-			vmResult.Details = fmt.Sprintf("state: %s", state)
-			vmRunning = true
-		} else {
-			vmResult.Passed = false
-			vmResult.Details = fmt.Sprintf("state: %s", state)
-			vmResult.Hint = fmt.Sprintf("Start the instance with 'abox start %s'", instanceName)
-		}
-		results = append(results, vmResult)
-
-		// Check 3: Network bridge
-		networkActive := be.Network().IsActive(inst.Bridge)
-		bridgeResult := CheckResult{Name: CheckNameBridge}
-		if networkActive {
-			bridgeResult.Passed = true
-			bridgeResult.Details = inst.Bridge
-		} else {
-			bridgeResult.Passed = false
-			bridgeResult.Details = fmt.Sprintf("bridge %s is inactive", inst.Bridge)
-			bridgeResult.Hint = fmt.Sprintf("Try 'abox start %s' to recreate the network", instanceName)
-		}
-		results = append(results, bridgeResult)
-
-		// Check 4: VM IP
-		ipResult := CheckResult{Name: CheckNameVMIP}
-		var vmIP string
-		if vmRunning {
-			ip, err := instance.GetIP(inst, be.VM())
-			if err != nil {
-				ipResult.Passed = false
-				ipResult.Details = err.Error()
-				ipResult.Hint = "VM may still be booting"
-			} else {
-				ipResult.Passed = true
-				ipResult.Details = ip
-				vmIP = ip
-			}
-		} else {
-			ipResult.Skipped = true
-		}
-		results = append(results, ipResult)
-
-		// Check 5: Host disk space
-		results = append(results, checkHostDiskSpace(paths))
-
-		return phase1ResultMsg{
-			inst:      inst,
-			paths:     paths,
-			vmIP:      vmIP,
-			vmRunning: vmRunning,
-			results:   results,
-		}
-	}
-}
-
-// runPhase2Cmd returns a command that runs phase 2 checks.
-// Data is passed explicitly to avoid stale model state in closures.
-func runPhase2Cmd(instanceName string, inst *config.Instance, paths *config.Paths, vmIP string, vmRunning bool) tea.Cmd {
-	return func() tea.Msg {
-		var wg sync.WaitGroup
-		var dnsResult, httpResult CheckResult
-		wg.Add(2)
-
-		go func() {
-			defer wg.Done()
-			dnsResult = checkDNSFilter(instanceName, paths, inst.DNS.Port)
-		}()
-
-		go func() {
-			defer wg.Done()
-			httpResult = checkHTTPFilter(instanceName, paths, inst.HTTP.Port)
-		}()
-
-		wg.Wait()
-
-		dnsUpstream := checkDNSUpstream(inst)
-		httpUpstream := checkHTTPUpstream()
-
-		return phase2ResultMsg{
-			dnsResult:    dnsResult,
-			httpResult:   httpResult,
-			dnsUpstream:  dnsUpstream,
-			httpUpstream: httpUpstream,
-			inst:         inst,
-			paths:        paths,
-			vmIP:         vmIP,
-			vmRunning:    vmRunning,
-		}
-	}
-}
-
-// runPhase3Cmd returns a command that runs phase 3 checks.
-func runPhase3Cmd(inst *config.Instance, paths *config.Paths, vmIP string, vmRunning bool, dnsResult, httpResult CheckResult) tea.Cmd {
-	return func() tea.Msg {
-		result := CheckResult{Name: CheckNameSSH}
-		sshWorks := false
-		if vmRunning && vmIP != "" {
-			if testSSH(paths, inst.GetUser(), vmIP) {
-				result.Passed = true
-				sshWorks = true
-			} else {
-				result.Passed = false
-				result.Details = "connection failed"
-				result.Hint = "VM may still be booting"
-			}
-		} else {
-			result.Skipped = true
-		}
-
-		return phase3ResultMsg{
-			sshResult:  result,
-			sshWorks:   sshWorks,
-			dnsResult:  dnsResult,
-			httpResult: httpResult,
-			inst:       inst,
-			paths:      paths,
-			vmIP:       vmIP,
-		}
-	}
-}
-
-// checkInVMGateway checks whether the VM can reach its gateway.
-func checkInVMGateway(paths *config.Paths, inst *config.Instance, vmIP string, sshWorks bool) CheckResult {
-	result := CheckResult{Name: CheckNameGateway}
-	if !sshWorks {
-		result.Skipped = true
-		return result
-	}
-	if testGatewayPing(paths, inst.GetUser(), vmIP, inst.Gateway) {
-		result.Passed = true
-		result.Details = inst.Gateway
-		return result
-	}
-	result.Details = "cannot reach gateway " + inst.Gateway
-	result.Hint = "Check network configuration"
-	return result
-}
-
-// checkInVMDNSResolve checks DNS resolution from inside the VM.
-func checkInVMDNSResolve(paths *config.Paths, inst *config.Instance, vmIP string, sshWorks bool, dnsResult CheckResult) CheckResult {
-	result := CheckResult{Name: CheckNameDNSResolve}
-	if !sshWorks || !dnsResult.Passed {
-		result.Skipped = true
-		return result
-	}
-	if testDNSResolution(paths, inst.GetUser(), vmIP, inst.Gateway) {
-		result.Passed = true
-		return result
-	}
-	result.Details = fmt.Sprintf("DNS query to %s failed", dnsfilter.HealthcheckDomain)
-	result.Hint = "Check dnsfilter or iptables NAT rules"
-	return result
-}
-
-// checkInVMHTTPProxy checks HTTP proxy reachability from inside the VM.
-func checkInVMHTTPProxy(paths *config.Paths, inst *config.Instance, vmIP string, sshWorks bool, httpResult CheckResult) CheckResult {
-	result := CheckResult{Name: CheckNameHTTPProxy}
-	if !sshWorks || !httpResult.Passed {
-		result.Skipped = true
-		return result
-	}
-	if testHTTPProxy(paths, inst.GetUser(), vmIP, inst.Gateway, inst.HTTP.Port) {
-		result.Passed = true
-		return result
-	}
-	result.Details = fmt.Sprintf("HTTP request to %s failed", httpfilter.HealthcheckDomain)
-	result.Hint = "Check httpfilter configuration"
-	return result
-}
-
-// skipOrRun returns the check result, or a skipped result if sshWorks is false.
-func skipOrRun(name string, sshWorks bool, fn func() CheckResult) CheckResult {
-	if !sshWorks {
-		return CheckResult{Name: name, Skipped: true}
-	}
-	return fn()
-}
-
-// checkNWFilterExists checks whether the nwfilter is defined for the instance.
-func checkNWFilterExists(inst *config.Instance) bool {
-	be, err := backend.ForInstance(inst)
-	if err != nil {
-		be, _ = backend.AutoDetect()
-	}
-	if be == nil {
-		return false
-	}
-	if ec := be.EgressController(); ec != nil {
-		ok, _ := ec.Verify(context.Background(), inst)
-		return ok
-	}
-	return false
-}
-
-// runPhase4Cmd returns a command that runs phase 4 checks.
-func runPhase4Cmd(inst *config.Instance, paths *config.Paths, vmIP string, sshWorks bool, dnsResult, httpResult CheckResult) tea.Cmd {
-	return func() tea.Msg {
-		user := inst.GetUser()
-		results := []CheckResult{
-			checkInVMGateway(paths, inst, vmIP, sshWorks),
-			checkInVMDNSResolve(paths, inst, vmIP, sshWorks, dnsResult),
-			checkInVMHTTPProxy(paths, inst, vmIP, sshWorks, httpResult),
-			skipOrRun(CheckNameGuestDisk, sshWorks, func() CheckResult {
-				return checkGuestDiskSpace(paths, user, vmIP)
-			}),
-			skipOrRun(CheckNameProxyEnv, sshWorks, func() CheckResult {
-				return checkProxyEnvVars(paths, user, vmIP, inst.Gateway, inst.HTTP.Port)
-			}),
-			skipOrRun(CheckNameDNSConfig, sshWorks, func() CheckResult {
-				return checkDNSConfig(paths, user, vmIP, inst.Gateway)
-			}),
-		}
-
-		return phase4ResultMsg{
-			results:        results,
-			securityMode:   "filtered",
-			nwfilterExists: checkNWFilterExists(inst),
+		sb.WriteString("\n")
+		if r.Hint != "" {
+			fmt.Fprintf(sb, "    Hint: %s\n", r.Hint)
 		}
 	}
 }
 
 // runDoctorTUI runs the doctor command with TUI.
-func runDoctorTUI(name string) error {
-	// Validate instance exists before showing TUI
-	if _, _, err := instance.LoadRequired(name); err != nil {
-		return err
+func runDoctorTUI(f *factory.Factory, name string) error {
+	// Cheap existence gate only, so a missing instance errors without the
+	// AltScreen flashing. Everything else (parse/validation failures) surfaces
+	// through checkConfig inside the TUI — one full load path, not two.
+	if !config.Exists(name) {
+		return fmt.Errorf("instance %q does not exist", name)
 	}
 
-	p := tea.NewProgram(newTuiModel(name))
+	// The egress-enforcement check may acquire the privilege helper. Under the
+	// bubbletea AltScreen an interactive sudo/pkexec prompt would corrupt the
+	// display, so only non-interactive escalation (setuid/external/running
+	// helper) is allowed; without one the check reports "could not verify".
+	f.SetNonInteractivePrivilege(true)
+
+	p := tea.NewProgram(newTuiModel(f, name))
 	finalModel, err := p.Run()
 	if err != nil {
 		return err
 	}
 
-	// Check if the TUI model had an error
-	if m, ok := finalModel.(tuiModel); ok && m.err != nil {
+	m, ok := finalModel.(tuiModel)
+	if !ok {
+		return nil
+	}
+	if m.err != nil {
 		return m.err
 	}
-
+	// Mirror the plain runner's exit-code contract, but only when the run
+	// completed — quitting mid-run is not a diagnostic verdict.
+	if m.done {
+		if _, failed, _, _ := CountResults(m.results); failed > 0 {
+			return &cmdutil.ErrSilent{}
+		}
+	}
 	return nil
 }

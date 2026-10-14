@@ -213,6 +213,89 @@ func TestDependenciesForGOOS(t *testing.T) {
 	}
 }
 
+// TestCheckTools_BackendMerge verifies CheckTools marks the requested backend's
+// tools required and other backends' optional, honoring an explicit backend
+// name over the ABOX_BACKEND selection (doctor passes the instance's backend).
+func TestCheckTools_BackendMerge(t *testing.T) {
+	backend.ResetForTesting()
+	defer backend.ResetForTesting()
+
+	backend.Register("selected", 10, func() backend.Backend {
+		return &fakeToolBackend{
+			name:  "selected",
+			tools: []backend.Tool{{Name: "abox-fake-selected-tool", UsedBy: "selected backend"}},
+		}
+	})
+	backend.Register("other", 20, func() backend.Backend {
+		return &fakeToolBackend{
+			name:  "other",
+			tools: []backend.Tool{{Name: "abox-fake-other-tool", UsedBy: "other backend"}},
+		}
+	})
+
+	// Env selects "selected", but the explicit argument must win.
+	t.Setenv(factory.EnvBackend, "selected")
+
+	requiredOf := func(statuses []ToolStatus, name string) (required, found bool) {
+		for _, ts := range statuses {
+			if ts.Name == name {
+				return ts.Required, true
+			}
+		}
+		return false, false
+	}
+
+	statuses := CheckTools("other")
+	if req, ok := requiredOf(statuses, "abox-fake-other-tool"); !ok || !req {
+		t.Errorf("explicit backend's tool: required=%v found=%v; want required", req, ok)
+	}
+	if req, ok := requiredOf(statuses, "abox-fake-selected-tool"); !ok || req {
+		t.Errorf("non-selected backend's tool: required=%v found=%v; want optional", req, ok)
+	}
+
+	// Empty / unregistered backend falls back to the env selection.
+	for _, arg := range []string{"", "not-registered"} {
+		statuses = CheckTools(arg)
+		if req, ok := requiredOf(statuses, "abox-fake-selected-tool"); !ok || !req {
+			t.Errorf("CheckTools(%q): env-selected backend's tool required=%v found=%v; want required", arg, req, ok)
+		}
+	}
+}
+
+func TestMissingRequired(t *testing.T) {
+	statuses := []ToolStatus{
+		{Name: "present-required", Found: true, Required: true},
+		{Name: "absent-required", Found: false, Required: true},
+		{Name: "absent-optional", Found: false, Required: false},
+	}
+	got := MissingRequired(statuses)
+	if len(got) != 1 || got[0] != "absent-required" {
+		t.Errorf("MissingRequired = %v, want [absent-required]", got)
+	}
+}
+
+func TestUnsatisfiedAlternatives(t *testing.T) {
+	all := func(string) bool { return true }
+	if got := unsatisfiedAlternatives(all); len(got) != 0 {
+		t.Errorf("all tools present: unsatisfied = %v, want none", got)
+	}
+
+	none := func(string) bool { return false }
+	got := unsatisfiedAlternatives(none)
+	if len(got) != len(alternativeGroups) {
+		t.Fatalf("no tools present: got %d unsatisfied groups, want %d (%v)", len(got), len(alternativeGroups), got)
+	}
+	if !strings.Contains(got[0], "pkexec or sudo") || !strings.Contains(got[1], "genisoimage or xorriso") {
+		t.Errorf("group descriptions must name the alternatives; got %v", got)
+	}
+
+	// One member per group suffices.
+	oneEach := func(name string) bool { return name == "sudo" || name == "xorriso" }
+	if got := unsatisfiedAlternatives(oneEach); len(got) != 0 {
+		t.Errorf("one member per group present: unsatisfied = %v, want none", got)
+	}
+}
+
 func containsStr(ss []string, want string) bool {
 	return slices.Contains(ss, want)
 }

@@ -477,6 +477,43 @@ func DeleteNetwork(name string) error {
 	return nil
 }
 
+// ConnectionOK reports whether the system libvirt daemon answers. virsh itself
+// fails fast on a refused/missing socket, so no extra timeout is layered here;
+// callers that need stronger bounding should wrap their own context.
+func ConnectionOK() error {
+	if _, err := virsh("version"); err != nil {
+		return fmt.Errorf("cannot connect to qemu:///system: %w", err)
+	}
+	return nil
+}
+
+// AllNetworkNames returns the names of all defined libvirt networks (active and
+// inactive).
+func AllNetworkNames() ([]string, error) {
+	return virshNameList("net-list", "--all", "--name")
+}
+
+// AllDomainNames returns the names of all defined libvirt domains (running and
+// stopped).
+func AllDomainNames() ([]string, error) {
+	return virshNameList("list", "--all", "--name")
+}
+
+// virshNameList runs a virsh --name listing and returns the non-empty lines.
+func virshNameList(args ...string) ([]string, error) {
+	output, err := virsh(args...)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for line := range strings.SplitSeq(output, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
 // NetworkExists checks if a network exists.
 func NetworkExists(name string) bool {
 	return virshOutputContainsLine(name, "net-list", "--all", "--name")

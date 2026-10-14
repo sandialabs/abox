@@ -42,8 +42,10 @@ Linux.
 | `vmrun` | all VMware VM lifecycle | ships with VMware Workstation Pro / Fusion |
 | `qemu-img` | base image conversion (qcow2 → vmdk) | already an abox dependency |
 
-`abox doctor` / `checkdeps` reports `vmrun` as an **optional** dependency (it is
-not needed for the libvirt backend).
+`abox check-deps` reports `vmrun` as **optional** unless vmware is the selected
+backend (`ABOX_BACKEND=vmware`), since it is not needed for the libvirt backend.
+`abox doctor <name>` checks the tools for the *instance's* recorded backend, so
+on a vmware instance a missing `vmrun` fails the Required-tools check.
 
 ## How it maps to abox's model
 

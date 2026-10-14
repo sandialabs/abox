@@ -31,7 +31,11 @@ abox doctor dev
 abox doctor dev --plain
 ```
 
-This checks: host configuration, VM state, network, DNS/HTTP filter services, SSH connectivity, and in-VM network configuration.
+This checks: host configuration, required external tools (the same probes as `abox check-deps`, for the instance's backend), VM state, network, DNS/HTTP filter services, SSH connectivity, and in-VM network configuration — plus backend-specific health: host prerequisites (libvirtd, libvirt group, and /dev/kvm on Linux; pf anchor wiring on macOS), the host route to the instance's gateway (catches a VPN stealing the subnet mid-session on macOS), vfkit/vmnet-helper process consistency, privilege-helper setup and version, filter daemon PID/port consistency, an empty-allowlist advisory for actively-filtering instances, duplicate subnets across instances, your own orphaned libvirt domains and their networks, and the Tetragon monitor daemon.
+
+The final Security phase grades egress enforcement for a running VM: whether the egress filter is defined (nwfilter on Linux, pf anchor on macOS) and whether the DNS redirect that forces guest traffic through the filters is live (kernel-verified iptables rules on Linux; marker-based on macOS, where the pass is annotated accordingly). These checks are skipped for stopped VMs — egress rules are applied at start and removed at stop — and report a warning rather than a failure when enforcement cannot be verified without an interactive privilege prompt. **A missing filter or dead DNS redirect fails `abox doctor` (non-zero exit); in earlier releases this was informational only.**
+
+Results are graded pass (`✓`), fail (`✗`), or warn (`⚠`, advisory). `abox doctor` exits non-zero when any check fails; warnings do not affect the exit code. A cleanly stopped (or paused) instance is a warning, not a failure — doctor exits 0 for it, with the running-VM-only checks skipped; a crashed or undeterminable VM state fails.
 
 ## Common Issues
 
@@ -267,7 +271,10 @@ or its network didn't come up.
    abox create dev --subnet 10.10.50.0/24
    ```
 
-2. **Clean up orphaned networks:**
+2. **Clean up orphaned networks:** `abox doctor` lists your orphaned domains
+   (`abox-<uid>-<name>`) and their networks, with the exact cleanup commands.
+   It never names another user's objects, so it can't find an orphaned network
+   whose domain is already gone; look for it manually:
    ```bash
    virsh net-list --all
    virsh net-destroy <bridge>     # the instance's bridge from its config.yaml

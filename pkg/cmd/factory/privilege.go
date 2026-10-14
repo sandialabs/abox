@@ -59,6 +59,29 @@ type PrivilegeHelper struct {
 // best-effort teardown in stop, or doctor on a non-TTY).
 var ErrInteractivePrivilegeRequired = errors.New("privilege escalation requires an interactive prompt, which is disabled for this operation")
 
+// dialAndPingHelper connects to a privilege-helper socket and verifies it
+// answers a Ping within HelperPingTimeout, returning the live connection (the
+// caller owns closing it) and the Ping reply body, which carries the helper's
+// version for checkHelperVersion. The ping goes via the OS-appropriate lifecycle
+// client (Egress on Linux, Pf on macOS) — the darwin helper registers only Pf,
+// so an Egress ping would fail Unimplemented. Single implementation for
+// external-helper adoption, spawned-helper verification, and doctor's probe.
+func dialAndPingHelper(socketPath, token string) (*grpc.ClientConn, string, error) {
+	conn, err := rpc.UnixDial(socketPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("cannot connect to %s: %w", socketPath, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), HelperPingTimeout)
+	defer cancel()
+	reply, err := newHelperControl(conn, token).Ping(ctx, &rpc.Empty{})
+	if err != nil {
+		_ = conn.Close()
+		return nil, "", fmt.Errorf("helper ping failed: %w", err)
+	}
+	return conn, reply.GetMessage(), nil
+}
+
 // connectExternalHelper connects to an existing privilege helper via env vars.
 func connectExternalHelper(errOut io.Writer, socketPath, token string) (*PrivilegeHelper, error) {
 	// Validate socket path for security
@@ -66,25 +89,11 @@ func connectExternalHelper(errOut io.Writer, socketPath, token string) (*Privile
 		return nil, fmt.Errorf("invalid external helper socket: %w", err)
 	}
 
-	conn, err := rpc.UnixDial(socketPath)
+	conn, version, err := dialAndPingHelper(socketPath, token)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to external helper at %s: %w", socketPath, err)
+		return nil, fmt.Errorf("external helper: %w", err)
 	}
-
-	client := rpc.NewEgressClientWithToken(conn, token)
-
-	// Verify the connection works. Ping via the OS-appropriate lifecycle client
-	// (Egress on Linux, Pf on macOS) — the darwin helper registers only Pf, so an
-	// Egress ping would fail Unimplemented.
-	ctx, cancel := context.WithTimeout(context.Background(), HelperPingTimeout)
-	defer cancel()
-
-	reply, err := newHelperControl(conn, token).Ping(ctx, &rpc.Empty{})
-	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("external helper ping failed: %w", err)
-	}
-	if err := checkHelperVersion(errOut, reply.GetMessage()); err != nil {
+	if err := checkHelperVersion(errOut, version); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -93,7 +102,7 @@ func connectExternalHelper(errOut io.Writer, socketPath, token string) (*Privile
 
 	return &PrivilegeHelper{
 		conn:       conn,
-		client:     client,
+		client:     rpc.NewEgressClientWithToken(conn, token),
 		token:      token,
 		socketPath: socketPath,
 		state:      helperRunning,
@@ -148,8 +157,28 @@ func validateExternalSocketPath(socketPath string) error {
 	return nil
 }
 
-// findSetuidHelper checks for an installed setuid abox-helper binary.
-// Returns the path if found and valid, or empty string if not available.
+// setuidHelperCandidates lists the known install locations for the setuid
+// abox-helper binary. Package var so tests can inject temp paths.
+var setuidHelperCandidates = []string{
+	"/usr/local/bin/abox-helper",
+	"/usr/bin/abox-helper",
+}
+
+// HelperDiagnosis reports why a setuid abox-helper is or is not usable.
+// Produced by DiagnoseSetuidHelper for diagnostic callers (doctor): the same
+// criteria that findSetuidHelper applies, but with the first failed criterion
+// surfaced instead of logged at debug.
+type HelperDiagnosis struct {
+	// Path is the usable helper when OK, or the candidate that got furthest
+	// through the criteria otherwise ("" when none exists at all).
+	Path string
+	OK   bool
+	// Reason names the first failed criterion for the reported Path.
+	Reason string
+}
+
+// DiagnoseSetuidHelper checks the known abox-helper locations against the
+// setuid-helper criteria and reports the outcome of the best candidate.
 //
 // The helper must meet all criteria:
 //  1. Exists at a known location
@@ -157,61 +186,108 @@ func validateExternalSocketPath(socketPath string) error {
 //  3. Has setuid bit set
 //  4. Group is "abox"
 //  5. Calling user is in the "abox" group
+func DiagnoseSetuidHelper() HelperDiagnosis {
+	// Criteria are ordered; the diagnosis for the candidate that passes the most
+	// criteria wins, so a root-owned helper missing only group membership reports
+	// that, not "not found" from the other candidate path.
+	best := HelperDiagnosis{Reason: "not found at " + strings.Join(setuidHelperCandidates, " or ")}
+	// Start at 0 so plain not-found candidates (depth 0) never displace the
+	// initial Reason naming every searched location.
+	bestDepth := 0
+
+	for _, path := range setuidHelperCandidates {
+		diag, depth := diagnoseHelperAt(path)
+		if diag.OK {
+			return diag
+		}
+		if depth > bestDepth {
+			best, bestDepth = diag, depth
+		}
+	}
+	return best
+}
+
+// diagnoseHelperAt applies the setuid-helper criteria to one candidate path,
+// returning the diagnosis and how many criteria passed (for best-candidate
+// selection across paths).
+func diagnoseHelperAt(path string) (HelperDiagnosis, int) {
+	diag := HelperDiagnosis{Path: path}
+
+	info, err := os.Lstat(path)
+	if err != nil {
+		diag.Path = ""
+		diag.Reason = "not found at " + path
+		return diag, 0
+	}
+
+	// Must be a regular file (not a symlink or directory)
+	if !info.Mode().IsRegular() {
+		diag.Reason = fmt.Sprintf("not a regular file (mode %s)", info.Mode())
+		return diag, 1
+	}
+
+	uidOwner, gidOwner, ok := sysutil.FileOwner(info)
+	if !ok {
+		// Ownership unknown (unsupported platform): fail closed — never treat
+		// an unverifiable binary as a trusted root-owned setuid helper.
+		diag.Reason = "cannot determine ownership on this platform"
+		return diag, 2
+	}
+
+	// Must be owned by root
+	if uidOwner != 0 {
+		diag.Reason = fmt.Sprintf("not owned by root (uid %d)", uidOwner)
+		return diag, 3
+	}
+
+	// Must have setuid bit set
+	if info.Mode()&os.ModeSetuid == 0 {
+		diag.Reason = "setuid bit not set"
+		return diag, 4
+	}
+
+	// Must have group "abox"
+	if !isGroupAbox(uint32(gidOwner)) { //nolint:gosec // gid from FileOwner is non-negative
+		diag.Reason = fmt.Sprintf("group is gid %d, want group 'abox'", gidOwner)
+		return diag, 5
+	}
+
+	// Calling user must be in "abox" group
+	if !privilege.UserInGroup("abox") {
+		diag.Reason = "current user is not in the 'abox' group"
+		return diag, 6
+	}
+
+	diag.OK = true
+	return diag, 7
+}
+
+// findSetuidHelper checks for an installed setuid abox-helper binary.
+// Returns the path if found and valid, or empty string if not available.
 func findSetuidHelper() string {
-	candidates := []string{
-		"/usr/local/bin/abox-helper",
-		"/usr/bin/abox-helper",
+	diag := DiagnoseSetuidHelper()
+	if !diag.OK {
+		logging.Debug("no usable setuid helper", "path", diag.Path, "reason", diag.Reason)
+		return ""
+	}
+	logging.Debug("found setuid helper", "path", diag.Path)
+	return diag.Path
+}
+
+// PingExternalHelper validates an external privilege-helper socket (as
+// configured via ABOX_PRIVILEGE_SOCKET) and pings it, without adopting it for
+// privileged work. Read-only and bounded by HelperPingTimeout; used by
+// diagnostic callers (doctor).
+func PingExternalHelper(socketPath, token string) error {
+	if err := validateExternalSocketPath(socketPath); err != nil {
+		return fmt.Errorf("invalid external helper socket: %w", err)
 	}
 
-	for _, path := range candidates {
-		info, err := os.Lstat(path)
-		if err != nil {
-			continue
-		}
-
-		// Must be a regular file (not a symlink or directory)
-		if !info.Mode().IsRegular() {
-			logging.Debug("setuid helper is not a regular file", "path", path, "mode", info.Mode())
-			continue
-		}
-
-		uidOwner, gidOwner, ok := sysutil.FileOwner(info)
-		if !ok {
-			// Ownership unknown (unsupported platform): fail closed — never treat
-			// an unverifiable binary as a trusted root-owned setuid helper.
-			logging.Debug("cannot determine setuid helper ownership on this platform", "path", path)
-			continue
-		}
-
-		// Must be owned by root
-		if uidOwner != 0 {
-			logging.Debug("setuid helper not owned by root", "path", path, "uid", uidOwner)
-			continue
-		}
-
-		// Must have setuid bit set
-		if info.Mode()&os.ModeSetuid == 0 {
-			logging.Debug("setuid helper missing setuid bit", "path", path)
-			continue
-		}
-
-		// Must have group "abox"
-		if !isGroupAbox(uint32(gidOwner)) { //nolint:gosec // gid from FileOwner is non-negative
-			logging.Debug("setuid helper not in abox group", "path", path, "gid", gidOwner)
-			continue
-		}
-
-		// Calling user must be in "abox" group
-		if !privilege.UserInGroup("abox") {
-			logging.Debug("current user not in abox group")
-			continue
-		}
-
-		logging.Debug("found setuid helper", "path", path)
-		return path
+	conn, _, err := dialAndPingHelper(socketPath, token)
+	if err != nil {
+		return err
 	}
-
-	return ""
+	return conn.Close()
 }
 
 // isGroupAbox checks if a GID belongs to the "abox" group.
@@ -368,29 +444,16 @@ func (h *PrivilegeHelper) start() error {
 	}
 	logging.Debug("privilege helper socket found")
 
-	// Connect to the helper
+	// Connect to the helper and verify it answers.
 	logging.Debug("connecting to privilege helper")
-	conn, err := rpc.UnixDial(h.socketPath)
+	conn, version, err := dialAndPingHelper(h.socketPath, h.token)
 	if err != nil {
 		h.cleanup()
-		return fmt.Errorf("failed to connect to helper: %w", err)
+		return fmt.Errorf("spawned helper: %w", err)
 	}
-
 	h.conn = conn
 	h.client = rpc.NewEgressClientWithToken(conn, h.token)
-
-	// Verify the helper is working. Ping via the OS-appropriate lifecycle client
-	// (Egress on Linux, Pf on macOS); the darwin helper registers only Pf.
-	logging.Debug("pinging privilege helper")
-	ctx, cancel := context.WithTimeout(context.Background(), HelperPingTimeout)
-	defer cancel()
-
-	reply, err := newHelperControl(conn, h.token).Ping(ctx, &rpc.Empty{})
-	if err != nil {
-		h.cleanup()
-		return fmt.Errorf("helper ping failed: %w", err)
-	}
-	if err := checkHelperVersion(h.errOut, reply.GetMessage()); err != nil {
+	if err := checkHelperVersion(h.errOut, version); err != nil {
 		h.cleanup()
 		return err
 	}
