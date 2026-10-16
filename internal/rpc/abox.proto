@@ -189,4 +189,12 @@ message MonitorStatus {
   string log_file = 3;
   int64 log_size_bytes = 4;
   string uptime = 5;
+  // Whether the daemon currently holds a connection to the virtio-serial
+  // socket. False with a running daemon means events are being lost. Optional
+  // so a newer CLI querying a daemon that predates this field reads "unknown"
+  // instead of a false "not connected".
+  optional bool connected = 6;
+  // Most recent failed connect attempt (e.g. permission denied); cleared on a
+  // successful connect.
+  string last_connect_error = 7;
 }

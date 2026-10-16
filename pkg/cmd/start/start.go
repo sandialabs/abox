@@ -412,6 +412,7 @@ func startHTTPFilter(w io.Writer, name string, paths *config.Paths, logLevel str
 func startMonitorDaemon(w io.Writer, name string, paths *config.Paths) error {
 	return startDaemon(w, name, "monitor", DaemonPaths{
 		Socket:  paths.MonitorRPCSocket,
+		Log:     paths.MonitorServiceLog,
 		PIDFile: paths.MonitorPIDFile,
 	})
 }

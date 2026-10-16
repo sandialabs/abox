@@ -354,8 +354,10 @@ or its network didn't come up.
 
 **Symptoms:**
 - `abox monitor logs <name>` is empty even though Tetragon is running in the VM
-- `abox monitor status <name>` shows `Events logged: 0` (with the socket reported as
-  existing and the daemon running)
+- `abox monitor status <name>` shows `Virtio connection: NOT connected` with a
+  `permission denied` last connect error, and `Events logged: 0`
+- `abox monitor logs <name> --service` shows the daemon warning
+  `cannot connect to monitor socket: permission denied` with the owning group and fix
 
 **Cause:**
 
@@ -381,7 +383,7 @@ libvirt versions, which is why group membership is required.)
    ```
 3. Restart the instance (`abox stop <name> && abox start <name>`) and confirm:
    ```bash
-   abox monitor status <name>     # Events logged: should be > 0
+   abox monitor status <name>     # Virtio connection: connected; Events logged > 0
    ```
 
 `abox start` prints a warning naming the exact group when it detects this. (libvirt

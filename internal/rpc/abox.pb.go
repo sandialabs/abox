@@ -981,14 +981,22 @@ func (x *LogLevelResp) GetLevel() string {
 }
 
 type MonitorStatus struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Running       bool                   `protobuf:"varint,1,opt,name=running,proto3" json:"running,omitempty"`
-	EventsLogged  uint64                 `protobuf:"varint,2,opt,name=events_logged,json=eventsLogged,proto3" json:"events_logged,omitempty"`
-	LogFile       string                 `protobuf:"bytes,3,opt,name=log_file,json=logFile,proto3" json:"log_file,omitempty"`
-	LogSizeBytes  int64                  `protobuf:"varint,4,opt,name=log_size_bytes,json=logSizeBytes,proto3" json:"log_size_bytes,omitempty"`
-	Uptime        string                 `protobuf:"bytes,5,opt,name=uptime,proto3" json:"uptime,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Running      bool                   `protobuf:"varint,1,opt,name=running,proto3" json:"running,omitempty"`
+	EventsLogged uint64                 `protobuf:"varint,2,opt,name=events_logged,json=eventsLogged,proto3" json:"events_logged,omitempty"`
+	LogFile      string                 `protobuf:"bytes,3,opt,name=log_file,json=logFile,proto3" json:"log_file,omitempty"`
+	LogSizeBytes int64                  `protobuf:"varint,4,opt,name=log_size_bytes,json=logSizeBytes,proto3" json:"log_size_bytes,omitempty"`
+	Uptime       string                 `protobuf:"bytes,5,opt,name=uptime,proto3" json:"uptime,omitempty"`
+	// Whether the daemon currently holds a connection to the virtio-serial
+	// socket. False with a running daemon means events are being lost. Optional
+	// so a newer CLI querying a daemon that predates this field reads "unknown"
+	// instead of a false "not connected".
+	Connected *bool `protobuf:"varint,6,opt,name=connected,proto3,oneof" json:"connected,omitempty"`
+	// Most recent failed connect attempt (e.g. permission denied); cleared on a
+	// successful connect.
+	LastConnectError string `protobuf:"bytes,7,opt,name=last_connect_error,json=lastConnectError,proto3" json:"last_connect_error,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *MonitorStatus) Reset() {
@@ -1052,6 +1060,20 @@ func (x *MonitorStatus) GetLogSizeBytes() int64 {
 func (x *MonitorStatus) GetUptime() string {
 	if x != nil {
 		return x.Uptime
+	}
+	return ""
+}
+
+func (x *MonitorStatus) GetConnected() bool {
+	if x != nil && x.Connected != nil {
+		return *x.Connected
+	}
+	return false
+}
+
+func (x *MonitorStatus) GetLastConnectError() string {
+	if x != nil {
+		return x.LastConnectError
 	}
 	return ""
 }
@@ -1125,13 +1147,17 @@ const file_internal_rpc_abox_proto_rawDesc = "" +
 	"\vLogLevelReq\x12\x14\n" +
 	"\x05level\x18\x01 \x01(\tR\x05level\"$\n" +
 	"\fLogLevelResp\x12\x14\n" +
-	"\x05level\x18\x01 \x01(\tR\x05level\"\xa7\x01\n" +
+	"\x05level\x18\x01 \x01(\tR\x05level\"\x86\x02\n" +
 	"\rMonitorStatus\x12\x18\n" +
 	"\arunning\x18\x01 \x01(\bR\arunning\x12#\n" +
 	"\revents_logged\x18\x02 \x01(\x04R\feventsLogged\x12\x19\n" +
 	"\blog_file\x18\x03 \x01(\tR\alogFile\x12$\n" +
 	"\x0elog_size_bytes\x18\x04 \x01(\x03R\flogSizeBytes\x12\x16\n" +
-	"\x06uptime\x18\x05 \x01(\tR\x06uptime2\x8b\x02\n" +
+	"\x06uptime\x18\x05 \x01(\tR\x06uptime\x12!\n" +
+	"\tconnected\x18\x06 \x01(\bH\x00R\tconnected\x88\x01\x01\x12,\n" +
+	"\x12last_connect_error\x18\a \x01(\tR\x10lastConnectErrorB\f\n" +
+	"\n" +
+	"_connected2\x8b\x02\n" +
 	"\x06Egress\x12$\n" +
 	"\x04Ping\x12\v.abox.Empty\x1a\x0f.abox.StringMsg\x12$\n" +
 	"\bShutdown\x12\v.abox.Empty\x1a\v.abox.Empty\x12<\n" +
@@ -1284,6 +1310,7 @@ func file_internal_rpc_abox_proto_init() {
 	if File_internal_rpc_abox_proto != nil {
 		return
 	}
+	file_internal_rpc_abox_proto_msgTypes[17].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

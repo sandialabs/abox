@@ -33,7 +33,5 @@ func warnIfMonitorSocketInaccessible(w io.Writer, paths *config.Paths) {
 	}
 
 	fmt.Fprintln(w, "Warning: monitor events may not be captured.")
-	fmt.Fprintf(w, "  The monitor socket is owned by group %q, which you are not a member of,\n", access.Group)
-	fmt.Fprintln(w, "  so the monitor daemon cannot connect to it.")
-	fmt.Fprintf(w, "  Fix: sudo usermod -aG %s \"$USER\"  (then start a new login session)\n", access.Group)
+	fmt.Fprintf(w, "  The monitor %s\n", access.Hint())
 }

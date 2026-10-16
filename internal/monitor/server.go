@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -38,6 +39,28 @@ type Server struct {
 	shutdown     chan struct{}
 	grpcServer   *grpc.Server
 	stopOnce     sync.Once
+
+	connMu        sync.Mutex // protects connected/lastConnError
+	connected     bool
+	lastConnError string
+}
+
+// setConnected records the virtio-serial connection state; a successful
+// connection clears the last connect error.
+func (s *Server) setConnected(connected bool) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	s.connected = connected
+	if connected {
+		s.lastConnError = ""
+	}
+}
+
+// recordConnectError records the most recent failed connect attempt for Status.
+func (s *Server) recordConnectError(err error) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	s.lastConnError = err.Error()
 }
 
 // NewServer creates a new monitor server.
@@ -89,6 +112,15 @@ func (s *Server) Start(ctx context.Context) error {
 
 // readLoop continuously reads from the virtio-serial socket and logs events.
 func (s *Server) readLoop(ctx context.Context) {
+	// Log the first connect at INFO so a healthy service log shows the pipeline
+	// came up; reconnects drop to DEBUG because a chardev that hands the client
+	// an immediate EOF (e.g. guest port closed on some QEMU versions) can make
+	// the connect/EOF cycle repeat every ~1s, which would otherwise flood the
+	// never-rotated service log. Note "connected" means the host side of the
+	// virtio-serial socket is attached — guest-side health (tetragon, the
+	// abox-monitor agent) is reported by EventsLogged and the guest journals.
+	// Live state is available via `monitor status`.
+	everConnected := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -98,8 +130,17 @@ func (s *Server) readLoop(ctx context.Context) {
 		default:
 		}
 
-		// Connect to virtio-serial socket with retry
-		mon, err := ConnectWithRetry(ctx, s.socketPath, time.Second)
+		// Connect to virtio-serial socket with retry. A missing socket is the
+		// normal boot race (libvirt creates it at VM start, and `monitor
+		// status` already reports a missing socket from its own stat), so only
+		// record errors that indicate a real connect problem (e.g. EACCES) —
+		// otherwise every freshly started instance would transiently show a
+		// scary "no such file" as its last connect error.
+		mon, err := ConnectWithRetry(ctx, s.socketPath, time.Second, func(connErr error) {
+			if !errors.Is(connErr, os.ErrNotExist) {
+				s.recordConnectError(connErr)
+			}
+		})
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -109,11 +150,18 @@ func (s *Server) readLoop(ctx context.Context) {
 			continue
 		}
 
-		logging.Debug("connected to virtio-serial socket", "path", s.socketPath)
+		s.setConnected(true)
+		if everConnected {
+			logging.Debug("reconnected to virtio-serial socket", "path", s.socketPath)
+		} else {
+			everConnected = true
+			logging.Info("connected to virtio-serial socket", "path", s.socketPath)
+		}
 
 		// Read events until error or shutdown
 		s.processEvents(ctx, mon)
 		_ = mon.Close()
+		s.setConnected(false)
 
 		// Brief pause before reconnecting
 		select {
@@ -207,12 +255,18 @@ func (s *Server) Status(ctx context.Context, req *rpc.Empty) (*rpc.MonitorStatus
 
 	uptime := time.Since(s.startTime).Round(time.Second)
 
+	s.connMu.Lock()
+	connected, lastConnError := s.connected, s.lastConnError
+	s.connMu.Unlock()
+
 	return &rpc.MonitorStatus{
-		Running:      true,
-		EventsLogged: s.eventsLogged.Load(),
-		LogFile:      s.logPath,
-		LogSizeBytes: logSize,
-		Uptime:       uptime.String(),
+		Running:          true,
+		EventsLogged:     s.eventsLogged.Load(),
+		LogFile:          s.logPath,
+		LogSizeBytes:     logSize,
+		Uptime:           uptime.String(),
+		Connected:        &connected,
+		LastConnectError: lastConnError,
 	}, nil
 }
 

@@ -24,6 +24,10 @@ type monitorStatusJSON struct {
 	LogFile       string `json:"log_file,omitempty"`
 	LogSizeBytes  int64  `json:"log_size_bytes,omitempty"`
 	Uptime        string `json:"uptime,omitempty"`
+	// Connected is a pointer so "unknown" (daemon predates the field) is
+	// distinguishable from an explicit false, which must never be omitted.
+	Connected        *bool  `json:"connected,omitempty"`
+	LastConnectError string `json:"last_connect_error,omitempty"`
 }
 
 // monitorState holds the loaded state needed to render monitor status.
@@ -199,13 +203,15 @@ func writeDaemonNotRunning(w io.Writer, state *monitorState, name string, export
 func writeDaemonRunning(w io.Writer, state *monitorState, name string, resp *rpc.MonitorStatus, exporter *cmdutil.Exporter) error {
 	if exporter.Enabled() {
 		return exporter.Write(w, monitorStatusJSON{
-			Enabled:       true,
-			VMRunning:     state.vmRunning,
-			DaemonRunning: true,
-			EventsLogged:  resp.EventsLogged,
-			LogFile:       resp.LogFile,
-			LogSizeBytes:  resp.LogSizeBytes,
-			Uptime:        resp.Uptime,
+			Enabled:          true,
+			VMRunning:        state.vmRunning,
+			DaemonRunning:    true,
+			EventsLogged:     resp.EventsLogged,
+			LogFile:          resp.LogFile,
+			LogSizeBytes:     resp.LogSizeBytes,
+			Uptime:           resp.Uptime,
+			Connected:        resp.Connected,
+			LastConnectError: resp.LastConnectError,
 		})
 	}
 
@@ -221,6 +227,18 @@ func writeDaemonRunning(w io.Writer, state *monitorState, name string, resp *rpc
 		fmt.Fprintf(w, "Virtio socket: %s (missing)\n", state.paths.MonitorSocket)
 	}
 	fmt.Fprintf(w, "Monitor daemon: running\n")
+	switch {
+	case resp.Connected == nil:
+		// Daemon predates the connected field (started by an older abox).
+		fmt.Fprintf(w, "  Virtio connection: unknown (daemon predates this abox version; restart the instance to upgrade it)\n")
+	case *resp.Connected:
+		fmt.Fprintf(w, "  Virtio connection: connected\n")
+	default:
+		fmt.Fprintf(w, "  Virtio connection: NOT connected\n")
+		if resp.LastConnectError != "" {
+			fmt.Fprintf(w, "  Last connect error: %s\n", resp.LastConnectError)
+		}
+	}
 	fmt.Fprintf(w, "  Events logged: %d\n", resp.EventsLogged)
 	fmt.Fprintf(w, "  Log file: %s\n", resp.LogFile)
 	fmt.Fprintf(w, "  Log size: %s\n", formatBytes(resp.LogSizeBytes))
@@ -228,10 +246,15 @@ func writeDaemonRunning(w io.Writer, state *monitorState, name string, resp *rpc
 
 	// If daemon is running but no events have been logged, provide hints
 	if resp.EventsLogged == 0 && state.vmRunning {
-		fmt.Fprintf(w, "\n  No events logged yet. Check inside VM:\n")
-		fmt.Fprintf(w, "    abox ssh %s\n", name)
-		fmt.Fprintf(w, "    sudo systemctl status tetragon\n")
-		fmt.Fprintf(w, "    sudo systemctl status abox-monitor\n")
+		if resp.Connected != nil && !*resp.Connected {
+			fmt.Fprintf(w, "\n  The daemon cannot read from the virtio-serial socket. Check the service log:\n")
+			fmt.Fprintf(w, "    abox monitor logs %s --service\n", name)
+		} else {
+			fmt.Fprintf(w, "\n  No events logged yet. Check inside VM:\n")
+			fmt.Fprintf(w, "    abox ssh %s\n", name)
+			fmt.Fprintf(w, "    sudo systemctl status tetragon\n")
+			fmt.Fprintf(w, "    sudo systemctl status abox-monitor\n")
+		}
 	}
 
 	return nil

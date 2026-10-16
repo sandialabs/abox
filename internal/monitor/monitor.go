@@ -3,6 +3,7 @@ package monitor
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -51,11 +52,20 @@ func connect(socketPath string) (*Monitor, error) {
 }
 
 // ConnectWithRetry attempts to connect to the socket with retries.
-// This is useful when waiting for the VM to start.
-func ConnectWithRetry(ctx context.Context, socketPath string, interval time.Duration) (*Monitor, error) {
+// This is useful when waiting for the VM to start. onError, if non-nil, is
+// invoked with each failed attempt's error (used by the daemon to expose the
+// last connect error via `monitor status`).
+//
+// A missing socket stays at DEBUG (normal boot race: libvirt creates it at VM
+// start). Permission denied is surfaced at WARN once per disconnected episode —
+// it means the daemon would otherwise retry forever and silently capture zero
+// events (e.g. the libvirt-created socket is owned by a qemu group the invoking
+// user is not in; see privilege.CheckSocketGroupAccess).
+func ConnectWithRetry(ctx context.Context, socketPath string, interval time.Duration, onError func(error)) (*Monitor, error) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	warnedPermission := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -64,6 +74,20 @@ func ConnectWithRetry(ctx context.Context, socketPath string, interval time.Dura
 			mon, err := connect(socketPath)
 			if err == nil {
 				return mon, nil
+			}
+			if onError != nil {
+				onError(err)
+			}
+			if errors.Is(err, os.ErrPermission) && !warnedPermission {
+				warnedPermission = true
+				args := []any{"path", socketPath}
+				// The group hint is empty when EACCES has another cause (mode
+				// bits, ACLs, SELinux) — omit it rather than log hint="".
+				if hint := connectHint(socketPath); hint != "" {
+					args = append(args, "hint", hint)
+				}
+				logging.Warn("cannot connect to monitor socket: permission denied; no events will be captured until this is fixed", args...)
+				continue
 			}
 			logging.Debug("waiting for monitor socket", "path", socketPath, "error", err)
 		}
