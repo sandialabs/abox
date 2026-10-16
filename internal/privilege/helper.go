@@ -113,7 +113,11 @@ func tokenAuthInterceptor(expectedToken string) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		// Allow Ping without auth for health checks. The helper registers a
 		// different service per platform (Egress/iptables on Linux, Pf/pfctl on
-		// darwin), so match both services' Ping method.
+		// darwin), so match both services' Ping method. The reply now carries the
+		// helper's build version/commit (see pingReply); exposing that without a
+		// token is safe because the socket itself is UID-gated at accept time via
+		// SO_PEERCRED (internal/rpc/rpc.go, uidCheckListener.Accept), so only the
+		// owning user can reach this handler at all.
 		if info.FullMethod == rpc.Egress_Ping_FullMethodName ||
 			info.FullMethod == rpc.Pf_Ping_FullMethodName {
 			return handler(ctx, req)

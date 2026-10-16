@@ -79,9 +79,14 @@ func connectExternalHelper(socketPath, token string) (*PrivilegeHelper, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), HelperPingTimeout)
 	defer cancel()
 
-	if _, err := newHelperControl(conn, token).Ping(ctx, &rpc.Empty{}); err != nil {
+	reply, err := newHelperControl(conn, token).Ping(ctx, &rpc.Empty{})
+	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("external helper ping failed: %w", err)
+	}
+	if err := privilege.CheckHelperVersion(reply.GetMessage()); err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
 
 	logging.Debug("connected to external privilege helper", "socket", socketPath)
@@ -366,10 +371,14 @@ func (h *PrivilegeHelper) start() error {
 	ctx, cancel := context.WithTimeout(context.Background(), HelperPingTimeout)
 	defer cancel()
 
-	_, err = newHelperControl(conn, h.token).Ping(ctx, &rpc.Empty{})
+	reply, err := newHelperControl(conn, h.token).Ping(ctx, &rpc.Empty{})
 	if err != nil {
 		h.cleanup()
 		return fmt.Errorf("helper ping failed: %w", err)
+	}
+	if err := privilege.CheckHelperVersion(reply.GetMessage()); err != nil {
+		h.cleanup()
+		return err
 	}
 	logging.Debug("privilege helper ready")
 
