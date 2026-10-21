@@ -248,6 +248,15 @@ Linux implementation — only the launch mechanism differs. See
 `abox.yaml` with `monitor.enabled: true` is not usable on macOS — the vfkit
 backend provides no monitor transport, so no Tetragon events are streamed.
 
+### Guest Clock and Host Sleep
+
+When the Mac sleeps, Virtualization.framework pauses the VM, so the guest's
+system clock stalls while the host clock keeps running. The guest cannot use
+NTP (the network is default-deny), so abox installs an `abox-timesync` systemd
+timer in every guest that resteps the system clock from the emulated RTC
+(which keeps following host time) within ~30 seconds of resume. See
+[Troubleshooting: Guest Clock Wrong After Host Sleep](troubleshooting.md#guest-clock-wrong-after-host-sleep).
+
 ### File Transfer
 
 `abox scp` works out of the box for copying files between the host and the VM.

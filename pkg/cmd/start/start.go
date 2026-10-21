@@ -582,6 +582,7 @@ func generateCloudInit(ctx context.Context, w io.Writer, be backend.Backend, ins
 
 	contributors := []cloudinit.Contributor{
 		&cloudinit.DNSContributor{Gateway: inst.Gateway},
+		&cloudinit.TimesyncContributor{},
 		&cloudinit.ProxyContributor{Gateway: inst.Gateway, HTTPPort: inst.HTTP.Port, CACert: caCert},
 		monitorContributor,
 	}

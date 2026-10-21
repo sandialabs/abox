@@ -78,7 +78,7 @@ stays faithful.
 | `iothreads=1` | Dedicated I/O thread for disk, reducing vCPU contention |
 | Disk: `cache=none`, `io=native` | Host page cache bypassed; direct I/O for lower latency |
 | Disk: `detect_zeroes=unmap` | Zero writes converted to TRIM, reclaiming space on thin-provisioned images |
-| `kvmclock` timer | Stable paravirtual clock; avoids drift from TSC/HPET |
+| `kvmclock` timer | Stable paravirtual clock; avoids drift from TSC/HPET. An in-guest `abox-timesync` timer (installed via cloud-init on all backends) complements it by restepping the clock from the RTC after host suspend, which also covers backends without kvmclock (vfkit). Guest-cooperative reliability, not a security boundary: guest root can disable it |
 | vhost multiqueue (`queues=min(vCPUs,4)`) | Spreads network RX/TX across vCPUs via multiple virtio-net queues |
 
 **Note:** If you use a custom domain template via `overrides.libvirt.template` in `abox.yaml`, these host hardening measures are not automatically applied. Your custom template must include them explicitly. See [abox.yaml: Backend Overrides](abox-yaml.md#backend-overrides).
