@@ -88,20 +88,28 @@ func runEdit(cmd *cobra.Command, opts *Options, name string) error {
 		return fmt.Errorf("instance %q does not exist", name)
 	}
 
-	inst, paths, err := config.Load(name)
-	if err != nil {
-		return err
-	}
-
 	// The lock serializes this edit against other config writers — in particular
 	// a concurrent `abox create` allocating subnets. For --subnet it covers
 	// validate -> network delete -> config.Save (the deferred release runs at
 	// function exit, after Save), so no concurrent allocation can grab the new
-	// /24 between its validation and persistence.
+	// /24 between its validation and persistence. The config is loaded only once
+	// the lock is held: a copy read before it could be stale by the time we
+	// Save, silently discarding a concurrent writer's update.
 	if err := config.AcquireLock(); err != nil {
 		return fmt.Errorf("failed to acquire lock: %w", err)
 	}
 	defer func() { _ = config.ReleaseLock() }()
+
+	// Re-check under the lock: the instance may have been removed while we
+	// waited for it.
+	if !config.Exists(name) {
+		return fmt.Errorf("instance %q does not exist", name)
+	}
+
+	inst, paths, err := config.Load(name)
+	if err != nil {
+		return err
+	}
 
 	changes, err := applyChanges(cmd, opts, inst, paths)
 	if err != nil {
@@ -213,13 +221,17 @@ func editSubnet(ctx context.Context, opts *Options, be backend.Backend, inst *co
 		return "", cmdutil.FlagErrorf("subnet is already %s", inst.Subnet)
 	}
 
-	// A stopped instance is required for two reasons: net-destroy on a bridge
-	// with a live VM attached is destructive (it yanks the guest's NIC out from
-	// under it), and stop's cleanupAfterStop removes host egress rules keyed on
-	// the CURRENT config — editing while running would strand the old-subnet
-	// rules when the instance is eventually stopped.
-	if be.VM().IsRunning(inst.Name) {
-		return "", fmt.Errorf("instance %q is running; stop it before changing the subnet", inst.Name)
+	// A stopped instance is required: net-destroy on a bridge with a live VM
+	// attached is destructive (it yanks the guest's NIC out from under it), and a
+	// running guest would keep its old-subnet address until restarted. Require a
+	// positively shut-off domain rather than merely "not running": a paused,
+	// suspended, or shutting-down domain is still an active qemu attached to the
+	// bridge, and a state we can't read (virsh error) must not green-light the
+	// network teardown either. No Exists() carve-out for undefined domains:
+	// Exists also reports false when virsh itself fails, which would bypass
+	// this check exactly when the state is unknowable.
+	if state := be.VM().State(inst.Name); state != backend.VMStateStopped {
+		return "", fmt.Errorf("instance %q is %s; stop it before changing the subnet", inst.Name, state)
 	}
 
 	// The filter daemons can outlive a stopped VM: a failed `abox start`
@@ -259,18 +271,20 @@ func editSubnet(ctx context.Context, opts *Options, be backend.Backend, inst *co
 	// from diverging — a saved new-subnet config pointing at a still-defined
 	// old-subnet network would silently boot the guest onto the wrong /24. This
 	// is net-destroy + net-undefine via unprivileged virsh (no privilege helper).
-	if be.Network().Exists(inst.Bridge) {
-		if err := be.Network().Delete(ctx, inst.Bridge); err != nil {
-			return "", fmt.Errorf("failed to delete network %q for subnet change: %w", inst.Bridge, err)
-		}
+	// Delete is not gated on Exists: Exists reports false on any virsh error, so
+	// a transient failure would skip the delete. A Delete failure is tolerated
+	// only when the network is then confirmed absent (net-undefine of a missing
+	// network errors too).
+	if err := be.Network().Delete(ctx, inst.Bridge); err != nil && be.Network().Exists(inst.Bridge) {
+		return "", fmt.Errorf("failed to delete network %q for subnet change: %w", inst.Bridge, err)
 	}
 
 	oldSubnet := inst.Subnet
 	inst.Subnet = opts.Subnet
 	inst.Gateway = gateway
 	// The guest is always .10 on its /24 (see config.DeriveHostIP); IPAddress
-	// seeds the TLS certificate SAN and the host-to-guest fallback address, so it
-	// must track the subnet.
+	// is the host-to-guest address (SSH, forwards, mounts), so it must track the
+	// subnet.
 	inst.IPAddress = config.DeriveHostIP(gateway)
 
 	return fmt.Sprintf("subnet: %s -> %s (guest IP %s, applied on next start)", oldSubnet, inst.Subnet, inst.IPAddress), nil

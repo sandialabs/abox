@@ -47,6 +47,14 @@ func stubDaemonAlive(t *testing.T, fn func(pidFile string) bool) {
 	t.Cleanup(func() { daemonAlive = orig })
 }
 
+// stoppedVM returns a VM manager whose domain exists and is shut off.
+func stoppedVM() *mock.VMManager {
+	return &mock.VMManager{
+		IsRunningFunc: func(string) bool { return false },
+		StateFunc:     func(string) backend.VMState { return backend.VMStateStopped },
+	}
+}
+
 // testInstance returns an instance shaped like one created on the libvirt
 // backend: subnet-derived gateway/IP, a bridge network, and a fixed MAC.
 func testInstance() *config.Instance {
@@ -127,24 +135,48 @@ func TestEditSubnet_RejectsNonLibvirtBackend(t *testing.T) {
 	}
 }
 
-func TestEditSubnet_RejectsRunningInstance(t *testing.T) {
-	isolateDataDir(t)
-	inst := testInstance()
-	opts := &Options{Factory: testFactory(), Name: inst.Name, Subnet: "10.77.0.0/24"}
+// TestEditSubnet_RejectsNonStoppedInstance asserts that only a positively
+// shut-off domain may have its network torn down: paused and shutting-down
+// domains are live qemu processes attached to the bridge, and an unreadable
+// state (virsh error -> unknown) must fail closed.
+func TestEditSubnet_RejectsNonStoppedInstance(t *testing.T) {
+	for _, state := range []backend.VMState{
+		backend.VMStateRunning,
+		backend.VMStatePaused,
+		backend.VMStateShutdown,
+		backend.VMStateCrashed,
+		backend.VMStateUnknown,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			isolateDataDir(t)
+			inst := testInstance()
+			opts := &Options{Factory: testFactory(), Name: inst.Name, Subnet: "10.77.0.0/24"}
 
-	be := &mock.Backend{
-		NameFunc: func() string { return "libvirt" },
-		VMFunc: func() backend.VMManager {
-			return &mock.VMManager{IsRunningFunc: func(string) bool { return true }}
-		},
-	}
+			be := &mock.Backend{
+				NameFunc: func() string { return "libvirt" },
+				VMFunc: func() backend.VMManager {
+					return &mock.VMManager{
+						// IsRunning deliberately reports false: the gate must not
+						// rely on it, since it only recognizes the running state.
+						IsRunningFunc: func(string) bool { return false },
+						StateFunc:     func(string) backend.VMState { return state },
+					}
+				},
+				NetworkFunc: func() backend.NetworkManager {
+					return &mock.NetworkManager{DeleteFunc: func(context.Context, string) error {
+						t.Error("network must not be deleted unless the VM is stopped")
+						return nil
+					}}
+				},
+			}
 
-	_, err := editSubnet(context.Background(), opts, be, inst, testPaths(t))
-	if err == nil {
-		t.Fatal("expected an error when the instance is running")
-	}
-	if !strings.Contains(err.Error(), `instance "edity" is running; stop it before changing the subnet`) {
-		t.Errorf("unexpected error message: %v", err)
+			if _, err := editSubnet(context.Background(), opts, be, inst, testPaths(t)); err == nil {
+				t.Fatalf("expected an error when the instance is %s", state)
+			}
+			if inst.Subnet != "10.10.10.0/24" {
+				t.Errorf("instance subnet mutated: %q", inst.Subnet)
+			}
+		})
 	}
 }
 
@@ -158,7 +190,7 @@ func TestEditSubnet_RejectsInvalidSubnet(t *testing.T) {
 	be := &mock.Backend{
 		NameFunc: func() string { return "libvirt" },
 		VMFunc: func() backend.VMManager {
-			return &mock.VMManager{IsRunningFunc: func(string) bool { return false }}
+			return stoppedVM()
 		},
 		NetworkFunc: func() backend.NetworkManager {
 			return &mock.NetworkManager{DeleteFunc: func(context.Context, string) error {
@@ -189,7 +221,7 @@ func TestEditSubnet_SuccessMutatesConfigAndDeletesNetwork(t *testing.T) {
 	be := &mock.Backend{
 		NameFunc: func() string { return "libvirt" },
 		VMFunc: func() backend.VMManager {
-			return &mock.VMManager{IsRunningFunc: func(string) bool { return false }}
+			return stoppedVM()
 		},
 		NetworkFunc: func() backend.NetworkManager {
 			return &mock.NetworkManager{
@@ -228,22 +260,26 @@ func TestEditSubnet_SuccessMutatesConfigAndDeletesNetwork(t *testing.T) {
 	}
 }
 
-func TestEditSubnet_SkipsDeleteWhenNetworkMissing(t *testing.T) {
+// TestEditSubnet_ToleratesDeleteFailureWhenNetworkMissing: Delete is always
+// attempted (Exists can report a false "missing" on virsh errors), and its
+// failure is tolerated when the network is confirmed absent afterwards.
+func TestEditSubnet_ToleratesDeleteFailureWhenNetworkMissing(t *testing.T) {
 	isolateDataDir(t)
 	inst := testInstance()
 	opts := &Options{Factory: testFactory(), Name: inst.Name, Subnet: "10.77.0.0/24"}
 
+	deleteCalled := false
 	be := &mock.Backend{
 		NameFunc: func() string { return "libvirt" },
 		VMFunc: func() backend.VMManager {
-			return &mock.VMManager{IsRunningFunc: func(string) bool { return false }}
+			return stoppedVM()
 		},
 		NetworkFunc: func() backend.NetworkManager {
 			return &mock.NetworkManager{
 				ExistsFunc: func(string) bool { return false },
 				DeleteFunc: func(context.Context, string) error {
-					t.Error("Network().Delete must not be called when the network does not exist")
-					return nil
+					deleteCalled = true
+					return errors.New("network not found")
 				},
 			}
 		},
@@ -251,6 +287,9 @@ func TestEditSubnet_SkipsDeleteWhenNetworkMissing(t *testing.T) {
 
 	if _, err := editSubnet(context.Background(), opts, be, inst, testPaths(t)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if !deleteCalled {
+		t.Error("Network().Delete must be attempted even when Exists reports false")
 	}
 	if inst.Subnet != "10.77.0.0/24" {
 		t.Errorf("Subnet = %q, want 10.77.0.0/24", inst.Subnet)
@@ -266,7 +305,7 @@ func TestEditSubnet_DeleteFailureAbortsBeforeMutation(t *testing.T) {
 	be := &mock.Backend{
 		NameFunc: func() string { return "libvirt" },
 		VMFunc: func() backend.VMManager {
-			return &mock.VMManager{IsRunningFunc: func(string) bool { return false }}
+			return stoppedVM()
 		},
 		NetworkFunc: func() backend.NetworkManager {
 			return &mock.NetworkManager{
@@ -304,7 +343,7 @@ func TestEditSubnet_RejectsLiveFilterDaemons(t *testing.T) {
 	be := &mock.Backend{
 		NameFunc: func() string { return "libvirt" },
 		VMFunc: func() backend.VMManager {
-			return &mock.VMManager{IsRunningFunc: func(string) bool { return false }}
+			return stoppedVM()
 		},
 		NetworkFunc: func() backend.NetworkManager {
 			return &mock.NetworkManager{DeleteFunc: func(context.Context, string) error {
