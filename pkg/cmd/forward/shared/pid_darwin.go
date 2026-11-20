@@ -3,56 +3,55 @@
 package shared
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
 )
 
-// FindPIDByPattern returns the PID of a process whose command line matches
-// every given pattern. The first pattern goes through `pgrep -f` (macOS has no
-// /proc, so the Linux cmdline scan is unavailable; pgrep matches against the
-// full argument list the same way); candidates are then filtered against the
-// remaining patterns via `ps`. The SSH tunnel is started with `ssh -f`
-// (self-backgrounding), so its PID is not the child abox launched — this lookup
-// recovers it by its -L/-R forward argument (e.g. "localhost:8080:localhost:80")
-// plus the instance's user@ip target.
-func FindPIDByPattern(patterns ...string) (int, error) {
-	joined := strings.Join(patterns, " ")
-	out, err := exec.Command("pgrep", "-f", patterns[0]).Output()
+// candidatePIDs lists running ssh processes via `pgrep -x ssh` (macOS has no
+// /proc). The SSH tunnel is started with `ssh -f` (self-backgrounding), so its
+// PID is not the child abox launched — processIsTunnel then recovers it by its
+// exact -L/-R forward argument plus the instance's user@ip target.
+func candidatePIDs() ([]int, error) {
+	out, err := exec.Command("pgrep", "-x", "ssh").Output()
 	trimmed := strings.TrimSpace(string(out))
 	if err != nil {
-		// pgrep exits 1 with no output when there are no matches; report the
-		// same not-found error the /proc scan does so WaitForSSHProcess keeps
-		// polling rather than aborting.
+		// pgrep exits 1 with no output when there are no matches: that is an
+		// empty candidate list, so WaitForTunnel keeps polling.
 		if trimmed == "" {
-			return 0, fmt.Errorf("no process found matching pattern: %s", joined)
+			return nil, nil
 		}
-		return 0, fmt.Errorf("pgrep failed: %w", err)
+		return nil, fmt.Errorf("pgrep failed: %w", err)
 	}
 
-	// Return the first valid PID that also matches the remaining patterns.
+	var pids []int
 	for line := range strings.FieldsSeq(trimmed) {
-		pid, perr := strconv.Atoi(line)
-		if perr != nil || pid <= 0 {
-			continue
+		if pid, perr := strconv.Atoi(line); perr == nil && pid > 0 {
+			pids = append(pids, pid)
 		}
-		if len(patterns) > 1 && !processMatchesAll(pid, patterns[1:]) {
-			continue
-		}
-		return pid, nil
 	}
-
-	return 0, fmt.Errorf("no process found matching pattern: %s", joined)
+	return pids, nil
 }
 
-// processMatchesAll fetches pid's full command line via ps and reports whether
-// it contains every pattern (pgrep -f only matched the first). A vanished or
-// unreadable process does not match.
-func processMatchesAll(pid int, patterns []string) bool {
-	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+// processInfo returns pid's owner uid and argv via ps. -ww disables width
+// truncation, which would otherwise cut the trailing user@ip target off long
+// ssh command lines. ps reports the command as one string, so argv is
+// recovered by splitting on whitespace; abox's own ssh arguments contain no
+// spaces, so this is exact for the tunnels we look for.
+func processInfo(pid int) ([]string, int, error) {
+	out, err := exec.Command("ps", "-ww", "-p", strconv.Itoa(pid), "-o", "uid=,command=").Output()
 	if err != nil {
-		return false
+		return nil, 0, err
 	}
-	return matchesAll(string(out), patterns)
+	fields := strings.Fields(string(out))
+	if len(fields) < 2 {
+		return nil, 0, errors.New("unexpected ps output")
+	}
+	uid, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return nil, 0, fmt.Errorf("unexpected ps uid %q: %w", fields[0], err)
+	}
+	return fields[1:], uid, nil
 }

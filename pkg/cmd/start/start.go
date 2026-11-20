@@ -102,7 +102,7 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 		}
 		// User mounts/forwards can likewise die independently of the VM (sshfs
 		// or ssh killed); re-establish any that are gone. Warn-only.
-		reconcileUserResources(w, inst, paths)
+		reconcileUserResources(w, inst, paths, false)
 		return nil
 	}
 
@@ -124,7 +124,7 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 	// stop. Only when the guest is reachable: sshfs/ssh against an unreachable
 	// guest would hang. All failures are warnings; the start itself succeeded.
 	if ready {
-		reconcileUserResources(w, inst, paths)
+		reconcileUserResources(w, inst, paths, true)
 	} else {
 		warnSkippedReconcile(w, paths)
 	}

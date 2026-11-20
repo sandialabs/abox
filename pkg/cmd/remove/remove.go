@@ -137,7 +137,7 @@ func runRemove(ctx context.Context, opts *Options, name string) error {
 	// root-owned helper. No-op off macOS / on a non-TTY.
 	opts.Factory.ConfigureInteractiveHelperSignaling()
 
-	stopServices(w, opts, name, paths)
+	stopServices(w, opts, name, inst, paths)
 	cleanupBackendResources(ctx, w, opts, be, inst, name)
 
 	// Delete instance data (user config directory)
@@ -175,10 +175,10 @@ func confirmRemove(opts *Options, w io.Writer, name string) error {
 }
 
 // stopServices stops port forwards and daemons for the instance.
-func stopServices(w io.Writer, opts *Options, name string, paths *config.Paths) {
+func stopServices(w io.Writer, opts *Options, name string, inst *config.Instance, paths *config.Paths) {
 	// Clean up port forwards
 	fmt.Fprintln(w, "  Stopping port forwards...")
-	if err := shared.CleanupForwards(paths.Instance); err != nil {
+	if err := shared.CleanupForwards(inst.GetUser(), inst.IPAddress, paths.Instance); err != nil {
 		logging.Warn("failed to clean up forwards", "error", err, "instance", name)
 	}
 

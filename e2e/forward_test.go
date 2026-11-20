@@ -270,9 +270,9 @@ func TestForwardReconcileOnStart(t *testing.T) {
 	if err != nil || entry == nil {
 		t.Fatalf("forward record missing after restart: entry=%v err=%v", entry, err)
 	}
-	livePID, ok := fwdshared.FindLiveTunnelPID(instCfg.GetUser(), instCfg.IPAddress, *entry)
-	if !ok {
-		t.Fatal("no live SSH tunnel found for the forward after restart")
+	livePID, ok, err := fwdshared.FindLiveTunnelPID(instCfg.GetUser(), instCfg.IPAddress, *entry)
+	if err != nil || !ok {
+		t.Fatalf("no live SSH tunnel found for the forward after restart (err=%v)", err)
 	}
 	if livePID != entry.PID {
 		t.Errorf("recorded PID %d does not match live tunnel PID %d", entry.PID, livePID)

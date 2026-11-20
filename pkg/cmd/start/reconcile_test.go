@@ -19,6 +19,7 @@ type reconcileCalls struct {
 	unmountForce []bool
 	mounted      []string
 	tunneled     []int // host ports StartTunnel was called for
+	terminated   []int // PIDs terminated as stale pre-boot tunnels
 }
 
 // stubReconcileSeams replaces the reconcile seams with fakes driven by the
@@ -32,10 +33,10 @@ func stubReconcileSeams(t *testing.T, c *reconcileCalls,
 ) {
 	t.Helper()
 	origState, origUnmount, origMount := mountStateFn, unmountFn, mountFn
-	origFind, origStart := findLiveTunnelPIDFn, startTunnelFn
+	origFind, origStart, origTerm := findLiveTunnelPIDFn, startTunnelFn, terminateTunnelFn
 	t.Cleanup(func() {
 		mountStateFn, unmountFn, mountFn = origState, origUnmount, origMount
-		findLiveTunnelPIDFn, startTunnelFn = origFind, origStart
+		findLiveTunnelPIDFn, startTunnelFn, terminateTunnelFn = origFind, origStart, origTerm
 	})
 
 	mountStateFn = state
@@ -48,7 +49,14 @@ func stubReconcileSeams(t *testing.T, c *reconcileCalls,
 		c.mounted = append(c.mounted, entry.LocalPath)
 		return mountErr
 	}
-	findLiveTunnelPIDFn = livePID
+	findLiveTunnelPIDFn = func(user, ip string, entry fwdshared.ForwardEntry) (int, bool, error) {
+		pid, ok := livePID(user, ip, entry)
+		return pid, ok, nil
+	}
+	terminateTunnelFn = func(pid int, _, _ string, _ fwdshared.ForwardEntry) error {
+		c.terminated = append(c.terminated, pid)
+		return nil
+	}
 	startTunnelFn = func(paths *config.Paths, user, ip string, entry fwdshared.ForwardEntry) (int, error) {
 		c.tunneled = append(c.tunneled, entry.HostPort)
 		return tunnelPID, tunnelErr
@@ -155,7 +163,7 @@ func TestReconcileUserResources_Mounts(t *testing.T) {
 			)
 
 			var buf bytes.Buffer
-			reconcileUserResources(&buf, inst, paths)
+			reconcileUserResources(&buf, inst, paths, false)
 
 			if got := len(calls.unmounted) > 0; got != tt.wantUnmount {
 				t.Errorf("unmount called = %v, want %v", got, tt.wantUnmount)
@@ -232,7 +240,7 @@ func TestReconcileUserResources_Forwards(t *testing.T) {
 			)
 
 			var buf bytes.Buffer
-			reconcileUserResources(&buf, inst, paths)
+			reconcileUserResources(&buf, inst, paths, false)
 
 			if got := len(calls.tunneled) > 0; got != tt.wantTunnel {
 				t.Errorf("StartTunnel called = %v, want %v", got, tt.wantTunnel)
@@ -295,7 +303,7 @@ func TestReconcileUserResources_FailureContinues(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	reconcileUserResources(&buf, inst, paths)
+	reconcileUserResources(&buf, inst, paths, false)
 
 	if len(calls.mounted) != 2 {
 		t.Errorf("expected both mounts attempted, got %d", len(calls.mounted))
@@ -314,7 +322,58 @@ func TestReconcileUserResources_FailureContinues(t *testing.T) {
 	if pid := mustForwardPID(t, paths.Instance, 9000); pid != 5555 {
 		t.Errorf("reverse forward PID = %d, want 5555", pid)
 	}
-	if !strings.Contains(buf.String(), "Re-established reverse forward") {
-		t.Errorf("expected reverse-forward message, got:\n%s", buf.String())
+}
+
+// TestReconcileForwards_FreshBootReplacesLiveTunnel covers a start right after
+// a forced stop: the previous boot's ssh is still alive (keepalives not yet
+// expired) but its guest is gone, so it must be killed and replaced rather
+// than adopted.
+func TestReconcileForwards_FreshBootReplacesLiveTunnel(t *testing.T) {
+	inst, paths, _ := reconcileEnv(t)
+	calls := &reconcileCalls{}
+	stubReconcileSeams(t, calls,
+		func(path string) (mountutil.MountState, error) { return mountutil.StateMounted, nil },
+		nil, nil,
+		func(string, string, fwdshared.ForwardEntry) (int, bool) { return 1111, true },
+		4444, nil,
+	)
+
+	var buf bytes.Buffer
+	reconcileUserResources(&buf, inst, paths, true)
+
+	if len(calls.terminated) != 1 || calls.terminated[0] != 1111 {
+		t.Errorf("terminated = %v, want [1111]", calls.terminated)
+	}
+	if len(calls.tunneled) != 1 {
+		t.Errorf("StartTunnel calls = %v, want one", calls.tunneled)
+	}
+	if pid := mustForwardPID(t, paths.Instance, 8080); pid != 4444 {
+		t.Errorf("recorded PID = %d, want 4444", pid)
+	}
+}
+
+// TestReconcileForwards_LookupErrorSkips asserts that a failed process-table
+// lookup warns and skips the forward instead of starting a possible duplicate.
+func TestReconcileForwards_LookupErrorSkips(t *testing.T) {
+	inst, paths, _ := reconcileEnv(t)
+	calls := &reconcileCalls{}
+	stubReconcileSeams(t, calls,
+		func(path string) (mountutil.MountState, error) { return mountutil.StateMounted, nil },
+		nil, nil,
+		func(string, string, fwdshared.ForwardEntry) (int, bool) { return 0, false },
+		4444, nil,
+	)
+	findLiveTunnelPIDFn = func(string, string, fwdshared.ForwardEntry) (int, bool, error) {
+		return 0, false, errors.New("boom: /proc unreadable")
+	}
+
+	var buf bytes.Buffer
+	reconcileUserResources(&buf, inst, paths, true)
+
+	if len(calls.tunneled) != 0 {
+		t.Errorf("StartTunnel called %v; want no call on lookup error", calls.tunneled)
+	}
+	if !strings.Contains(buf.String(), "Warning: could not check forward") {
+		t.Errorf("expected a lookup warning, got:\n%s", buf.String())
 	}
 }

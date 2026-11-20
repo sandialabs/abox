@@ -60,7 +60,7 @@ func runList(f *factory.Factory, exporter *cmdutil.Exporter, name string) error 
 		return fmt.Errorf("instance %q does not exist", name)
 	}
 
-	_, paths, err := config.Load(name)
+	inst, paths, err := config.Load(name)
 	if err != nil {
 		return err
 	}
@@ -70,7 +70,7 @@ func runList(f *factory.Factory, exporter *cmdutil.Exporter, name string) error 
 		return fmt.Errorf("failed to load forwards: %w", err)
 	}
 
-	items := collectForwards(forwards)
+	items := collectForwards(inst, forwards)
 
 	if exporter.Enabled() {
 		return exporter.Write(f.IO.Out, items)
@@ -84,7 +84,7 @@ func runList(f *factory.Factory, exporter *cmdutil.Exporter, name string) error 
 }
 
 // collectForwards converts shared.ForwardsFile entries into JSON-ready items.
-func collectForwards(forwards *shared.ForwardsFile) []forwardJSON {
+func collectForwards(inst *config.Instance, forwards *shared.ForwardsFile) []forwardJSON {
 	items := make([]forwardJSON, 0, len(forwards.Forwards))
 	for _, fwd := range forwards.Forwards {
 		direction := "host→guest"
@@ -92,7 +92,7 @@ func collectForwards(forwards *shared.ForwardsFile) []forwardJSON {
 			direction = "guest→host"
 		}
 		status := "inactive"
-		if shared.IsPIDRunning(fwd.PID) {
+		if shared.IsTunnelPID(fwd.PID, inst.GetUser(), inst.IPAddress, fwd) {
 			status = "active"
 		}
 		items = append(items, forwardJSON{

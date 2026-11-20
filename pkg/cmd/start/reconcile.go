@@ -21,6 +21,7 @@ var (
 	mountFn             = mountshared.Mount
 	findLiveTunnelPIDFn = fwdshared.FindLiveTunnelPID
 	startTunnelFn       = fwdshared.StartTunnel
+	terminateTunnelFn   = fwdshared.TerminateTunnelPID
 )
 
 // reconcileUserResources re-establishes the user-created SSHFS mounts
@@ -33,9 +34,14 @@ var (
 // fine, and a record is always KEPT on failure — dropping it would lose the
 // user's intent, and `abox mount remove` / `abox forward remove` remain the
 // explicit cleanup paths.
-func reconcileUserResources(w io.Writer, inst *config.Instance, paths *config.Paths) {
+//
+// freshBoot is true when the VM was just started (not already running): any
+// tunnel still alive then belongs to the previous boot — e.g. after a forced
+// stop, ssh lingers until its keepalives expire — and is about to die, so it
+// is replaced rather than adopted.
+func reconcileUserResources(w io.Writer, inst *config.Instance, paths *config.Paths, freshBoot bool) {
 	reconcileMounts(w, inst, paths)
-	reconcileForwards(w, inst, paths)
+	reconcileForwards(w, inst, paths, freshBoot)
 }
 
 // reconcileMounts walks the recorded mounts: a live mount is left alone, a
@@ -86,14 +92,21 @@ func reconcileMounts(w io.Writer, inst *config.Instance, paths *config.Paths) {
 			fmt.Fprintf(w, "  Warning: could not re-establish mount %s: %v\n", m.LocalPath, err)
 			continue
 		}
+		if m.AllowOther {
+			// allow_other exposes the guest's files to every local user; make
+			// its automatic re-opening impossible to miss.
+			fmt.Fprintf(w, "  Warning: re-opened allow_other mount %s:%s at %s (visible to other local users)\n", inst.Name, m.RemotePath, m.LocalPath)
+			continue
+		}
 		fmt.Fprintf(w, "  Re-established mount %s:%s at %s\n", inst.Name, m.RemotePath, m.LocalPath)
 	}
 }
 
 // reconcileForwards walks the recorded port forwards: a tunnel found live by
-// cmdline match is kept (its recorded PID corrected if it moved), and a dead
-// one is restarted with a fresh PID recorded.
-func reconcileForwards(w io.Writer, inst *config.Instance, paths *config.Paths) {
+// cmdline match is kept (its recorded PID corrected if it moved) unless
+// freshBoot, in which case it is killed and replaced; a dead one is restarted
+// with a fresh PID recorded.
+func reconcileForwards(w io.Writer, inst *config.Instance, paths *config.Paths, freshBoot bool) {
 	forwards, err := fwdshared.LoadForwards(paths.Instance)
 	if err != nil {
 		fmt.Fprintf(w, "  Warning: could not read forward records: %v\n", err)
@@ -101,7 +114,23 @@ func reconcileForwards(w io.Writer, inst *config.Instance, paths *config.Paths) 
 	}
 
 	for _, f := range forwards.Forwards {
-		if pid, ok := findLiveTunnelPIDFn(inst.GetUser(), inst.IPAddress, f); ok {
+		pid, ok, err := findLiveTunnelPIDFn(inst.GetUser(), inst.IPAddress, f)
+		if err != nil {
+			// Can't tell whether the tunnel is live; starting another could
+			// duplicate it.
+			fmt.Fprintf(w, "  Warning: could not check forward for host port %d: %v\n", f.HostPort, err)
+			continue
+		}
+		if ok && freshBoot {
+			// Exact argv + uid + target match (see FindLiveTunnelPID), so pid
+			// is this forward's own pre-boot tunnel.
+			if err := terminateTunnelFn(pid, inst.GetUser(), inst.IPAddress, f); err != nil {
+				fmt.Fprintf(w, "  Warning: could not stop stale tunnel (pid %d) for host port %d: %v\n", pid, f.HostPort, err)
+				continue
+			}
+			ok = false
+		}
+		if ok {
 			if pid == f.PID {
 				continue // tunnel alive and record accurate
 			}
@@ -112,7 +141,7 @@ func reconcileForwards(w io.Writer, inst *config.Instance, paths *config.Paths) 
 			continue
 		}
 
-		pid, err := startTunnelFn(paths, inst.GetUser(), inst.IPAddress, f)
+		pid, err = startTunnelFn(paths, inst.GetUser(), inst.IPAddress, f)
 		if err != nil {
 			// Keep the record: `abox forward remove` is the explicit cleanup.
 			fmt.Fprintf(w, "  Warning: could not re-establish forward for host port %d: %v\n", f.HostPort, err)
@@ -122,7 +151,9 @@ func reconcileForwards(w io.Writer, inst *config.Instance, paths *config.Paths) 
 			fmt.Fprintf(w, "  Warning: could not update forward record for host port %d: %v\n", f.HostPort, err)
 		}
 		if f.Reverse {
-			fmt.Fprintf(w, "  Re-established reverse forward guest:%d -> host:%d (pid %d)\n", f.GuestPort, f.HostPort, pid)
+			// A reverse forward lets the guest reach a host service; flag its
+			// automatic re-opening rather than reporting it like a plain forward.
+			fmt.Fprintf(w, "  Warning: re-opened reverse forward guest:%d -> host:%d (pid %d); the guest can reach this host port\n", f.GuestPort, f.HostPort, pid)
 		} else {
 			fmt.Fprintf(w, "  Re-established forward localhost:%d -> guest:%d (pid %d)\n", f.HostPort, f.GuestPort, pid)
 		}

@@ -23,26 +23,48 @@ func TestForwardArg(t *testing.T) {
 	}
 }
 
-// TestMatchesAll locks the multi-pattern requirement behind FindLiveTunnelPID:
-// a candidate command line must contain BOTH the forward spec and the
-// instance's user@ip target. The spec alone can legitimately appear in another
-// instance's tunnel (or a user's own ssh), whose PID must not be adopted — once
-// recorded, `abox forward remove` would kill it.
-func TestMatchesAll(t *testing.T) {
-	spec := "localhost:8080:localhost:80"
-	cmdline := "ssh -o IdentitiesOnly=yes -L " + spec + " -N -f dev@192.168.77.2"
+// TestTunnelMatches locks the exact-argv requirement behind FindLiveTunnelPID
+// and IsTunnelPID: a candidate must be ssh, carry the entry's own -L/-R flag
+// directly followed by the exact forward spec, and (when given) the exact
+// user@ip target. Any looser match risks adopting — and later killing — an
+// unrelated process.
+func TestTunnelMatches(t *testing.T) {
+	const target = "dev@192.168.77.2"
+	forward := ForwardEntry{HostPort: 8080, GuestPort: 80}
+	// Same spec string as forward ("localhost:8080:localhost:80"), opposite flag.
+	mirrored := ForwardEntry{HostPort: 80, GuestPort: 8080, Reverse: true}
+	ssh22 := ForwardEntry{HostPort: 2022, GuestPort: 22}
 
-	if !matchesAll(cmdline, []string{spec, "dev@192.168.77.2"}) {
-		t.Error("expected cmdline with matching spec and target to match")
+	argv := func(flag, spec, tgt string) []string {
+		return []string{"ssh", "-o", "IdentitiesOnly=yes", flag, spec, "-N", "-f", tgt}
 	}
-	if matchesAll(cmdline, []string{spec, "dev@192.168.88.2"}) {
-		t.Error("same spec with a different target must NOT match")
+
+	tests := []struct {
+		name   string
+		argv   []string
+		entry  ForwardEntry
+		target string
+		want   bool
+	}{
+		{"forward matches", argv("-L", "localhost:8080:localhost:80", target), forward, target, true},
+		{"absolute ssh path matches", append([]string{"/usr/bin/ssh"}, argv("-L", "localhost:8080:localhost:80", target)[1:]...), forward, target, true},
+		{"reverse matches", argv("-R", "localhost:8080:localhost:80", target), mirrored, target, true},
+		{"forward does not adopt mirrored reverse", argv("-R", "localhost:8080:localhost:80", target), forward, target, false},
+		{"reverse does not adopt mirrored forward", argv("-L", "localhost:8080:localhost:80", target), mirrored, target, false},
+		{"guest 22 does not match 2222", argv("-L", "localhost:2022:localhost:2222", target), ssh22, target, false},
+		{"different target", argv("-L", "localhost:8080:localhost:80", "dev@192.168.88.2"), forward, target, false},
+		{"target prefix is not a match", argv("-L", "localhost:8080:localhost:80", target+"0"), forward, target, false},
+		{"empty target skips target check", argv("-L", "localhost:8080:localhost:80", "other@10.0.0.1"), forward, "", true},
+		{"non-ssh argv0", append([]string{"sh"}, argv("-L", "localhost:8080:localhost:80", target)[1:]...), forward, target, false},
+		{"spec not after flag", []string{"ssh", "localhost:8080:localhost:80", "-L", "x", target}, forward, target, false},
+		{"empty argv", nil, forward, target, false},
 	}
-	if matchesAll(cmdline, []string{"localhost:9090:localhost:90", "dev@192.168.77.2"}) {
-		t.Error("same target with a different spec must NOT match")
-	}
-	if !matchesAll(cmdline, []string{spec}) {
-		t.Error("single-pattern match should still work")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tunnelMatches(tt.argv, tt.entry, tt.target); got != tt.want {
+				t.Errorf("tunnelMatches(%q) = %v, want %v", tt.argv, got, tt.want)
+			}
+		})
 	}
 }
 
