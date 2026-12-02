@@ -151,11 +151,14 @@ func ConnectTimeoutOptions() []string {
 
 // TunnelOptions returns SSH options optimized for long-running tunnels.
 // These options include keepalive settings to detect and recover from
-// connection issues.
+// connection issues. ExitOnForwardFailure makes ssh exit instead of
+// daemonizing (-f) without the forward when the listen port is taken, so a
+// failed tunnel is reported as a failure rather than adopted as live.
 func TunnelOptions() []string {
 	return []string{
 		"-o", "ServerAliveInterval=30",
 		"-o", "ServerAliveCountMax=3",
+		"-o", "ExitOnForwardFailure=yes",
 	}
 }
 

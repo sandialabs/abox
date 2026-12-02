@@ -84,7 +84,7 @@ func runRestartOne(w io.Writer, f *factory.Factory, name, portStr string) error 
 		return fmt.Errorf("no forward found for host port %d", hostPort)
 	}
 
-	if shared.IsPIDRunning(entry.PID) {
+	if shared.IsTunnelPID(entry.PID, inst.GetUser(), ip, *entry) {
 		fmt.Fprintf(w, "Forward on host port %d is already active (pid %d)\n", hostPort, entry.PID)
 		return nil
 	}
@@ -137,7 +137,7 @@ func runRestartAll(w io.Writer, f *factory.Factory, name string) error {
 
 	restarted := 0
 	for _, entry := range forwards.Forwards {
-		if shared.IsPIDRunning(entry.PID) {
+		if shared.IsTunnelPID(entry.PID, inst.GetUser(), ip, entry) {
 			fmt.Fprintf(w, "Forward on host port %d is already active (pid %d), skipping\n", entry.HostPort, entry.PID)
 			continue
 		}

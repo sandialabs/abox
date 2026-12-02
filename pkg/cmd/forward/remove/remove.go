@@ -6,7 +6,6 @@ import (
 
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/internal/logging"
-	"github.com/sandialabs/abox/internal/procutil"
 	"github.com/sandialabs/abox/pkg/cmd/completion"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 	"github.com/sandialabs/abox/pkg/cmd/forward/shared"
@@ -57,7 +56,7 @@ func runRemove(f *factory.Factory, name, portStr string) error {
 		return fmt.Errorf("instance %q does not exist", name)
 	}
 
-	_, paths, err := config.Load(name)
+	inst, paths, err := config.Load(name)
 	if err != nil {
 		return err
 	}
@@ -72,10 +71,8 @@ func runRemove(f *factory.Factory, name, portStr string) error {
 	}
 
 	// Kill the SSH tunnel process
-	if shared.IsPIDRunning(entry.PID) {
-		if err := procutil.TerminatePID(entry.PID); err != nil {
-			logging.Warn("failed to kill forward process", "error", err, "instance", name, "pid", entry.PID)
-		}
+	if err := shared.StopTunnel(inst.GetUser(), inst.IPAddress, *entry); err != nil {
+		logging.Warn("failed to kill forward process", "error", err, "instance", name, "pid", entry.PID)
 	}
 
 	// Remove from forwards file
