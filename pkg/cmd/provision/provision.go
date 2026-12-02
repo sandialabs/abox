@@ -207,8 +207,7 @@ func handleSSHDrop(w io.Writer, paths *config.Paths, sshUser, ip, marker string)
 // isSSHConnectionError returns true if the error indicates an SSH connection
 // failure (exit status 255).
 func isSSHConnectionError(err error) bool {
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		return exitErr.ExitCode() == 255
 	}
 	return false

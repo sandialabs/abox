@@ -42,26 +42,22 @@ func run() int {
 }
 
 func handleError(f *factory.Factory, cmd interface{ UsageString() string }, err error) int {
-	var cancel *cmdutil.ErrCancel
-	if errors.As(err, &cancel) {
+	if _, ok := errors.AsType[*cmdutil.ErrCancel](err); ok {
 		return 0
 	}
 
-	var silent *cmdutil.ErrSilent
-	if errors.As(err, &silent) {
+	if _, ok := errors.AsType[*cmdutil.ErrSilent](err); ok {
 		return 1
 	}
 
-	var noResults *cmdutil.NoResultsError
-	if errors.As(err, &noResults) {
+	if noResults, ok := errors.AsType[*cmdutil.NoResultsError](err); ok {
 		if noResults.Message != "" {
 			fmt.Fprintln(f.IO.ErrOut, noResults.Message)
 		}
 		return 0
 	}
 
-	var flagErr *cmdutil.ErrFlag
-	if errors.As(err, &flagErr) {
+	if _, ok := errors.AsType[*cmdutil.ErrFlag](err); ok {
 		fmt.Fprintln(f.IO.ErrOut, err)
 		fmt.Fprintln(f.IO.ErrOut)
 		fmt.Fprint(f.IO.ErrOut, cmd.UsageString())
@@ -70,8 +66,7 @@ func handleError(f *factory.Factory, cmd interface{ UsageString() string }, err 
 
 	fmt.Fprintln(f.IO.ErrOut, err)
 
-	var hint *cmdutil.ErrHint
-	if errors.As(err, &hint) {
+	if hint, ok := errors.AsType[*cmdutil.ErrHint](err); ok {
 		fmt.Fprintln(f.IO.ErrOut)
 		fmt.Fprintln(f.IO.ErrOut, hint.Hint)
 	}

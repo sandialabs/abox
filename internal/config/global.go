@@ -87,28 +87,38 @@ func LoadGlobalConfig() (*GlobalConfig, error) {
 		return nil, fmt.Errorf("global config: subnet_pool: %w", err)
 	}
 	if cfg.StorageDir != "" {
-		if err := validateStorageDir(cfg.StorageDir); err != nil {
-			return nil, fmt.Errorf("global config: %w", err)
+		dir, err := normalizeStorageDir(cfg.StorageDir)
+		if err != nil {
+			return nil, err
 		}
-		cfg.StorageDir = filepath.Clean(cfg.StorageDir)
-		// The caller's own default root is allowed (it's what an unset
-		// storage_dir means); anything else in the shared tree is not.
-		if cfg.StorageDir != LibvirtStorageDir() {
-			if err := validation.ValidateStorageRoot(cfg.StorageDir, LibvirtImagesDir); err != nil {
-				return nil, fmt.Errorf("global config: storage_dir: %w", err)
-			}
-		}
-		// The storage tree's "instances/<name>" and "base" levels would alias
-		// abox's own per-instance config dirs and base-image cache if the two
-		// trees overlapped — and a failed create's disk-dir cleanup would then
-		// delete the instance's config dir.
-		if baseDir, err := getBaseDir(); err == nil &&
-			(validation.PathWithin(cfg.StorageDir, baseDir) || validation.PathWithin(baseDir, cfg.StorageDir)) {
-			return nil, fmt.Errorf("global config: storage_dir must not overlap the abox data directory %s (got %q)", baseDir, cfg.StorageDir)
-		}
+		cfg.StorageDir = dir
 	}
 
 	return cfg, nil
+}
+
+// normalizeStorageDir validates a configured storage_dir and returns it cleaned.
+func normalizeStorageDir(dir string) (string, error) {
+	if err := validateStorageDir(dir); err != nil {
+		return "", fmt.Errorf("global config: %w", err)
+	}
+	dir = filepath.Clean(dir)
+	// The caller's own default root is allowed (it's what an unset
+	// storage_dir means); anything else in the shared tree is not.
+	if dir != LibvirtStorageDir() {
+		if err := validation.ValidateStorageRoot(dir, LibvirtImagesDir); err != nil {
+			return "", fmt.Errorf("global config: storage_dir: %w", err)
+		}
+	}
+	// The storage tree's "instances/<name>" and "base" levels would alias
+	// abox's own per-instance config dirs and base-image cache if the two
+	// trees overlapped — and a failed create's disk-dir cleanup would then
+	// delete the instance's config dir.
+	if baseDir, err := getBaseDir(); err == nil &&
+		(validation.PathWithin(dir, baseDir) || validation.PathWithin(baseDir, dir)) {
+		return "", fmt.Errorf("global config: storage_dir must not overlap the abox data directory %s (got %q)", baseDir, dir)
+	}
+	return dir, nil
 }
 
 // GetPathsForNewInstance resolves paths for an instance being created or
