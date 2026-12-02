@@ -3,6 +3,7 @@ package config
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -93,7 +94,10 @@ var lockFile File
 // the host-wide interface namespace and key the host egress iptables chains
 // (which hash the bridge name), so folding the uid into the hash keeps two users'
 // same-named instances from colliding on a shared host. The result is always
-// "abx-" + 11 hex chars = 15 chars and passes privilege.ValidateBridgeName. The
+// "abx-" + 11 base62 chars = 15 chars and passes privilege.ValidateBridgeName.
+// Base62 (not hex) packs all 64 bits of the truncated hash into the 11 chars
+// IFNAMSIZ leaves, so an offline search for an instance name whose bridge
+// collides with another user's costs ~2^64 hashes instead of ~2^44. The
 // "abx-" prefix is deliberately disjoint from every legacy derivation ("abox-",
 // "ab-"): the privilege helper gives legacy-named bridges a weaker, teardown-only
 // authorization, and a shared namespace would let an offline hash search mint a
@@ -102,7 +106,20 @@ var lockFile File
 // peer uid — keep the two in sync (see the sync test in internal/privilege).
 func GenerateBridgeName(uid int, instanceName string) string {
 	h := sha256.Sum256(fmt.Appendf(nil, "%d/%s", uid, instanceName))
-	return "abx-" + fmt.Sprintf("%x", h[:6])[:11] // 4 + 11 = 15 chars
+	return "abx-" + base62Hash(h) // 4 + 11 = 15 chars
+}
+
+// base62Hash encodes the first 8 bytes of h as exactly 11 base62 chars
+// (62^11 > 2^64, so no bits are lost).
+func base62Hash(h [sha256.Size]byte) string {
+	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	v := binary.BigEndian.Uint64(h[:8])
+	var out [11]byte
+	for i := range out {
+		out[i] = alphabet[v%62]
+		v /= 62
+	}
+	return string(out[:])
 }
 
 // LegacyBridgeName reproduces the pre-multi-user bridge derivation (name-only):

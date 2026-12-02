@@ -13,7 +13,7 @@ import (
 )
 
 func TestGenerateBridgeName(t *testing.T) {
-	// Every (uid, name) hashes to "abx-<11 hex>" = 15 chars regardless of name
+	// Every (uid, name) hashes to "abx-<11 base62>" = 15 chars regardless of name
 	// length, staying within the Linux IFNAMSIZ limit and passing
 	// privilege.ValidateBridgeName (which the privilege helper applies). The
 	// prefix must stay disjoint from the legacy "abox-"/"ab-" namespace so the
@@ -40,6 +40,24 @@ func TestGenerateBridgeName(t *testing.T) {
 				t.Errorf("GenerateBridgeName(1000, %q) = %q, fails ValidateBridgeName: %v", instance, got, err)
 			}
 		})
+	}
+}
+
+func TestGenerateBridgeName_Golden(t *testing.T) {
+	// Pins the encoding: bridge names are persistent host state, so any change
+	// here strands existing instances. Values computed independently (python:
+	// first 8 bytes of sha256("<uid>/<name>") big-endian, little-end-first base62).
+	for _, c := range []struct {
+		uid  int
+		name string
+		want string
+	}{
+		{1000, "dev", "abx-yAxNvzPazq9"},
+		{0, "x", "abx-DQMhZuJCg6f"},
+	} {
+		if got := GenerateBridgeName(c.uid, c.name); got != c.want {
+			t.Errorf("GenerateBridgeName(%d, %q) = %q, want %q", c.uid, c.name, got, c.want)
+		}
 	}
 }
 

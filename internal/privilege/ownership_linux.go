@@ -4,6 +4,7 @@ package privilege
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 
 	"github.com/sandialabs/abox/internal/logging"
@@ -25,13 +26,21 @@ import (
 // package (tests are not TCB) asserts the two stay identical.
 
 // ownedBridgeName recomputes the per-user bridge for (uid, instance):
-// "abx-" + first 11 hex chars of sha256("<uid>/<instance>"). The "abx-" prefix
-// is disjoint from both legacy derivations ("abox-", "ab-"), so a legacy name
+// "abx-" + the first 8 bytes of sha256("<uid>/<instance>") as 11 base62 chars
+// (all 64 bits fit; hex would keep only 44, cheap to collide offline). The
+// "abx-" prefix is disjoint from both legacy derivations ("abox-", "ab-"), so a legacy name
 // can never collide with — and thereby get legacy-leniency teardown on —
 // another user's current per-user bridge.
 func ownedBridgeName(uid int, instance string) string {
 	h := sha256.Sum256(fmt.Appendf(nil, "%d/%s", uid, instance))
-	return "abx-" + fmt.Sprintf("%x", h[:6])[:11]
+	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	v := binary.BigEndian.Uint64(h[:8])
+	var out [11]byte
+	for i := range out {
+		out[i] = alphabet[v%62]
+		v /= 62
+	}
+	return "abx-" + string(out[:])
 }
 
 // legacyBridgeName returns the pre-multi-user (name-only) bridge derivation
