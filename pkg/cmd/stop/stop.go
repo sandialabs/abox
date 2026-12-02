@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/sandialabs/abox/internal/backend"
@@ -67,7 +68,7 @@ func Run(ctx context.Context, opts *Options, name string) error {
 func (o *Options) out() io.Writer { return o.Factory.IO.Out }
 
 func runStop(ctx context.Context, opts *Options, name string) error {
-	inst, _, err := instance.LoadRequired(name)
+	inst, paths, err := instance.LoadRequired(name)
 	if err != nil {
 		return err
 	}
@@ -80,6 +81,19 @@ func runStop(ctx context.Context, opts *Options, name string) error {
 	}
 
 	if !be.VM().IsRunning(name) {
+		// Filter/monitor daemons can outlive the VM (a failed start leaves them
+		// behind after force-stopping it; out-of-band VM death doesn't reap them).
+		// Reap only the daemons, never egress enforcement: if the backend's view
+		// is wrong and the VM is actually running, dead filters fail closed (no
+		// DNS, no proxy) whereas removed egress rules would fail open. Leftover
+		// rules on a stopped VM are inert and replaced on the next start. Require
+		// a positively shut-off state so a paused domain keeps its filters.
+		if be.VM().State(name) == backend.VMStateStopped && leftoverDaemons(paths) {
+			fmt.Fprintf(w, "Instance %q is not running; stopping leftover daemons.\n", name)
+			stopDaemons(w, inst, name, true)
+			logging.AuditInstance(name, logging.ActionInstanceStop, "leftover_daemons", true)
+			return nil
+		}
 		fmt.Fprintf(w, "Instance %q is not running.\n", name)
 		return nil
 	}
@@ -105,6 +119,16 @@ func runStop(ctx context.Context, opts *Options, name string) error {
 
 	return nil
 }
+
+// leftoverDaemons reports whether any of the instance's filter or monitor
+// daemons is still alive. The monitor is checked even if monitoring has since
+// been disabled in config, since a daemon started earlier may still run.
+func leftoverDaemons(paths *config.Paths) bool {
+	return slices.ContainsFunc([]string{paths.DNSPIDFile, paths.HTTPPIDFile, paths.MonitorPIDFile}, daemonAliveFn)
+}
+
+// daemonAliveFn is a seam so tests can simulate live daemons.
+var daemonAliveFn = daemon.AliveByPIDFile
 
 // stopVM stops the VM either forcefully or gracefully with a timeout fallback.
 func stopVM(ctx context.Context, w io.Writer, be backend.Backend, name string, force bool) error {
@@ -174,14 +198,28 @@ func cleanupAfterStop(ctx context.Context, w io.Writer, opts *Options, inst *con
 		}
 	}
 
-	if inst.Monitor.Enabled {
+	stopDaemons(w, inst, name, false)
+}
+
+// stopDaemons stops the instance's monitor (when enabled, or always if
+// forceMonitor), HTTP filter, and DNS filter daemons. Each stop is a no-op when
+// its daemon isn't running.
+func stopDaemons(w io.Writer, inst *config.Instance, name string, forceMonitor bool) {
+	if inst.Monitor.Enabled || forceMonitor {
 		fmt.Fprintln(w, "Stopping monitor daemon...")
-		daemon.StopMonitorDaemon(name)
+		stopMonitorFn(name)
 	}
 
 	fmt.Fprintln(w, "Stopping HTTP filter...")
-	daemon.StopHTTPFilter(name)
+	stopHTTPFn(name)
 
 	fmt.Fprintln(w, "Stopping DNS filter...")
-	daemon.StopDNSFilter(name)
+	stopDNSFn(name)
 }
+
+// Daemon stop seams so tests can observe which daemons were stopped.
+var (
+	stopMonitorFn = daemon.StopMonitorDaemon
+	stopHTTPFn    = daemon.StopHTTPFilter
+	stopDNSFn     = daemon.StopDNSFilter
+)

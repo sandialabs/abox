@@ -185,15 +185,22 @@ func (m *VMManager) Exists(name string) bool {
 
 // IsRunning reports whether the instance's .vmx is among the running VMs.
 func (m *VMManager) IsRunning(name string) bool {
+	running, err := m.isRunning(name)
+	return err == nil && running
+}
+
+// isRunning is IsRunning with lookup failures (vmx path, vmrun list) returned
+// as errors, so State can report them as unknown rather than stopped.
+func (m *VMManager) isRunning(name string) (bool, error) {
 	vmx, err := vmxPathFor(name)
 	if err != nil {
-		return false
+		return false, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout.Default)
 	defer cancel()
 	running, err := vmrun.ListRunning(ctx)
 	if err != nil {
-		return false
+		return false, err
 	}
 	// Normalize both sides so a benign path difference (trailing "..", redundant
 	// separators, or a symlinked component) between our derived path and vmrun's
@@ -203,10 +210,10 @@ func (m *VMManager) IsRunning(name string) bool {
 	want := resolvePath(vmx)
 	for _, r := range running {
 		if resolvePath(r) == want {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // resolvePath returns a canonical form of p for comparison: EvalSymlinks when it
@@ -220,15 +227,22 @@ func resolvePath(p string) string {
 
 // State returns the VM state. vmrun exposes only running/not-running, so the
 // mapping is coarse: running -> Running; defined-but-not-running -> Stopped;
-// not defined -> Unknown. (No paused/crashed distinction is available.)
+// not defined, or vmrun unable to list running VMs -> Unknown. (No
+// paused/crashed distinction is available.) A failed lookup must not read as
+// Stopped: callers treat Stopped as license for teardown.
 func (m *VMManager) State(name string) backend.VMState {
 	if !m.Exists(name) {
 		return backend.VMStateUnknown
 	}
-	if m.IsRunning(name) {
+	running, err := m.isRunning(name)
+	switch {
+	case err != nil:
+		return backend.VMStateUnknown
+	case running:
 		return backend.VMStateRunning
+	default:
+		return backend.VMStateStopped
 	}
-	return backend.VMStateStopped
 }
 
 // GetIP returns the guest's static IP address. abox assigns every guest a static

@@ -2,6 +2,7 @@ package vmware
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -164,6 +165,26 @@ func TestIsRunningAndState(t *testing.T) {
 	}
 	if s := m.State("dev"); s != backend.VMStateRunning {
 		t.Errorf("State = %q want running", s)
+	}
+}
+
+// TestStateUnknownWhenVmrunFails: a failed `vmrun list` must read as unknown,
+// not stopped — callers treat Stopped as license for teardown.
+func TestStateUnknownWhenVmrunFails(t *testing.T) {
+	paths := setupPaths(t)
+	m := &VMManager{}
+	if err := m.Create(context.Background(), testInstance(), paths, backend.VMCreateOptions{}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	restore := vmrun.SetRunCommandForTest(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return nil, errors.New("vmrun: service unavailable")
+	})
+	defer restore()
+	if m.IsRunning("dev") {
+		t.Error("IsRunning should be false on vmrun error")
+	}
+	if s := m.State("dev"); s != backend.VMStateUnknown {
+		t.Errorf("State = %q want unknown", s)
 	}
 }
 

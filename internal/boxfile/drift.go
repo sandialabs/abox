@@ -25,6 +25,7 @@ func (d FieldDiff) String() string {
 const (
 	applyViaConfigEdit = "apply with `abox config edit` + `abox restart`"
 	applyViaRecreate   = "apply by recreating the instance (`abox down --remove` then `abox up`)"
+	applyViaSubnetEdit = "apply with `abox stop` + `abox config edit --subnet` + `abox start` (libvirt only; other backends must recreate)"
 )
 
 // Drift reports the abox.yaml-sourced fields that differ from an existing
@@ -62,12 +63,12 @@ func resourceDrift(box *Boxfile, inst *config.Instance) []FieldDiff {
 	if box.DNS.Upstream != "" && box.DNS.Upstream != inst.DNS.Upstream {
 		d = append(d, mkDiff("dns.upstream", box.DNS.Upstream, inst.DNS.Upstream, applyViaConfigEdit))
 	}
-	// Identity / network (recreate-only).
+	// Identity (recreate-only) and network.
 	if box.Base != "" && box.Base != inst.Base {
 		d = append(d, mkDiff("base", box.Base, inst.Base, applyViaRecreate))
 	}
 	if box.Subnet != "" && box.Subnet != inst.Subnet {
-		d = append(d, mkDiff("subnet", box.Subnet, inst.Subnet, applyViaRecreate))
+		d = append(d, mkDiff("subnet", box.Subnet, inst.Subnet, applyViaSubnetEdit))
 	}
 	return d
 }
