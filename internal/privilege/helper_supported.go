@@ -14,19 +14,18 @@ import (
 	"github.com/sandialabs/abox/internal/rpc"
 )
 
-// pingResponse is the body of the Ping RPC response.
-const pingResponse = "pong"
-
 // safeEnv is the minimal environment for child processes.
 // Defense-in-depth: even though the setuid binary clears its own environment
 // at startup, explicitly setting cmd.Env prevents any env vars set by Go
 // runtime or library code from leaking to iptables.
 var safeEnv = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
 
-// pingReply builds the health-check response body shared by every platform's
-// helper server (EgressServer on Linux, PfServer on darwin).
+// pingReply builds the health-check response shared by every platform's
+// helper server (EgressServer on Linux, PfServer on darwin). The body carries
+// the helper's build version so the CLI can detect a stale installed helper;
+// see pingReplyBody and CheckHelperVersion in versioncheck.go.
 func pingReply() *rpc.StringMsg {
-	return &rpc.StringMsg{Message: pingResponse}
+	return &rpc.StringMsg{Message: pingReplyBody()}
 }
 
 // shutdownServerAsync performs the shared graceful-shutdown dance used by every
