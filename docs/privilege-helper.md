@@ -156,6 +156,25 @@ abox checks for privilege escalation methods in this order:
 > external-helper mode, set the env vars only in a trusted, short-lived shell and
 > do not persist them.
 
+### Version check
+
+On connect, abox asks the helper for its build version and commit and compares
+them with its own. A leading `v` is ignored, and either commit may be an
+abbreviation of the other, so a goreleaser build (`0.10.1`, full commit) matches
+a `make` build of the same tag (`v0.10.1`, short commit).
+
+- **Release CLI** (a clean tagged version such as `v0.10.1` or `v0.11.0-rc.1`):
+  any mismatch is a hard error, including a helper that is a development build.
+  This catches a stale setuid helper left behind after upgrading the CLI, or a
+  leftover dev build from an earlier `make install-helper`. Reinstall the
+  helper with `sudo make install-helper` or your package manager.
+- **Development CLI** (untagged or dirty `git describe` output, e.g.
+  `v0.10.0-3-gabc1234-dirty`): a mismatch prints a warning and continues, so
+  you don't have to reinstall the helper after every commit. Reinstall it when
+  the warning appears after changes to the helper or its protocol.
+
+This applies to the external helper (`ABOX_PRIVILEGE_SOCKET`) too.
+
 ### Uninstalling
 
 ```bash

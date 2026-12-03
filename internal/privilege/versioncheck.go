@@ -7,7 +7,9 @@ package privilege
 // lives next to the parser so the two sides of the format cannot drift.
 
 import (
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/sandialabs/abox/internal/version"
@@ -22,22 +24,70 @@ func pingReplyBody() string {
 	return fmt.Sprintf("%s %s %s", pingResponsePrefix, version.Version, version.Commit)
 }
 
-// CheckHelperVersion verifies that the helper's Ping reply body reports
-// exactly this binary's version and commit. Any mismatch is a hard error:
-// a stale installed helper (e.g. an old setuid abox-helper left behind after
-// upgrading the CLI) must not be allowed to perform privileged operations
-// built from different code.
+// HelperVersionWarning is returned by CheckHelperVersion for a version skew
+// when the CLI is a development build (an untagged or dirty `git describe`,
+// or plain `go build`). It is advisory: callers print it and continue, so the
+// dev loop doesn't require `sudo make install-helper` after every commit.
+type HelperVersionWarning struct {
+	msg string
+}
+
+func (w *HelperVersionWarning) Error() string { return w.msg }
+
+// releaseVersionRE matches a tagged release version: semver core plus an
+// optional prerelease that starts with a letter ("1.2.3", "v1.2.3-rc.1").
+// `git describe` dev versions ("v1.2.3-4-gabc1234") fail it because their
+// suffix starts with a digit; "-dirty" is excluded separately.
+var releaseVersionRE = regexp.MustCompile(`^v?\d+\.\d+\.\d+(-[A-Za-z][0-9A-Za-z.]*)?$`)
+
+// isReleaseVersion reports whether v is a tagged, clean release build.
+func isReleaseVersion(v string) bool {
+	return releaseVersionRE.MatchString(v) && !strings.Contains(v, "dirty")
+}
+
+// minCommitPrefix is the shortest commit abbreviation accepted as a match for a
+// longer one (`git rev-parse --short` never goes below 7).
+const minCommitPrefix = 7
+
+// commitsMatch reports whether two commit ids name the same commit, allowing
+// one to be an abbreviation of the other: the Makefile injects
+// `git rev-parse --short` while goreleaser injects the full SHA.
+func commitsMatch(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	return len(a) >= minCommitPrefix && strings.HasPrefix(b, a)
+}
+
+// CheckHelperVersion verifies that the helper's Ping reply body reports this
+// binary's version and commit. A leading "v" is ignored (goreleaser strips it,
+// `git describe` keeps it) and either commit may be an abbreviation of the
+// other.
 //
-// A bare "pong" (a helper that predates version reporting) is also rejected,
-// as is anything unparseable.
+// For a release CLI any mismatch is a hard error: a stale installed helper
+// (e.g. an old setuid abox-helper, or a leftover dev build from an earlier
+// `make install-helper`) must not perform privileged operations built from
+// different code. For a development CLI the mismatch is returned as a
+// *HelperVersionWarning instead, which callers report without failing.
+//
+// A bare "pong" (a helper that predates version reporting) follows the same
+// rule. Anything unparseable is always an error.
 //
 // Known limitation: two plain `go build` binaries both report "dev"/"none"
-// and therefore pass. That is unavoidable without build metadata, and it is
-// not the skew scenario that matters here — the one that does is an installed
-// setuid helper left behind after the CLI was reinstalled, and installed
-// builds carry LDFLAGS-injected version info.
+// and therefore match silently.
 func CheckHelperVersion(replyBody string) error {
 	cliVersion := fmt.Sprintf("%s (%s)", version.Version, version.Commit)
+
+	// mismatch applies the release-strict, dev-warn policy to msg.
+	mismatch := func(msg string) error {
+		if isReleaseVersion(version.Version) {
+			return errors.New(msg)
+		}
+		return &HelperVersionWarning{msg: msg}
+	}
 
 	fields := strings.Fields(replyBody)
 	switch {
@@ -45,21 +95,23 @@ func CheckHelperVersion(replyBody string) error {
 		return fmt.Errorf("unexpected ping reply from privilege helper: %q", replyBody)
 	case len(fields) == 1:
 		// Old helper that predates version reporting: replied with a bare "pong".
-		return fmt.Errorf("privilege helper is too old to report its version; "+
+		return mismatch(fmt.Sprintf("privilege helper is too old to report its version; "+
 			"reinstall the helper with 'make install-helper' (or your package manager) so it matches the CLI (%s)",
-			cliVersion)
+			cliVersion))
 	case len(fields) != 3:
 		return fmt.Errorf("malformed ping reply from privilege helper: %q", replyBody)
 	}
 
-	if fields[1] != version.Version || fields[2] != version.Commit {
-		// %q for the helper-reported fields: they come from the remote peer, and
-		// quoting escapes any control characters (e.g. terminal escapes) before
-		// the string reaches the user's terminal.
-		return fmt.Errorf("privilege helper version mismatch: helper is %q (commit %q) but CLI is %s; "+
-			"reinstall the helper with 'make install-helper' (or your package manager) so it matches the CLI",
-			fields[1], fields[2], cliVersion)
+	helperVersion, helperCommit := fields[1], fields[2]
+	if strings.TrimPrefix(helperVersion, "v") == strings.TrimPrefix(version.Version, "v") &&
+		commitsMatch(helperCommit, version.Commit) {
+		return nil
 	}
 
-	return nil
+	// %q for the helper-reported fields: they come from the remote peer, and
+	// quoting escapes any control characters (e.g. terminal escapes) before
+	// the string reaches the user's terminal.
+	return mismatch(fmt.Sprintf("privilege helper version mismatch: helper is %q (commit %q) but CLI is %s; "+
+		"reinstall the helper with 'make install-helper' (or your package manager) so it matches the CLI",
+		helperVersion, helperCommit, cliVersion))
 }

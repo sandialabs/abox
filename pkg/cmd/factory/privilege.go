@@ -60,7 +60,7 @@ type PrivilegeHelper struct {
 var ErrInteractivePrivilegeRequired = errors.New("privilege escalation requires an interactive prompt, which is disabled for this operation")
 
 // connectExternalHelper connects to an existing privilege helper via env vars.
-func connectExternalHelper(socketPath, token string) (*PrivilegeHelper, error) {
+func connectExternalHelper(errOut io.Writer, socketPath, token string) (*PrivilegeHelper, error) {
 	// Validate socket path for security
 	if err := validateExternalSocketPath(socketPath); err != nil {
 		return nil, fmt.Errorf("invalid external helper socket: %w", err)
@@ -84,7 +84,7 @@ func connectExternalHelper(socketPath, token string) (*PrivilegeHelper, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("external helper ping failed: %w", err)
 	}
-	if err := privilege.CheckHelperVersion(reply.GetMessage()); err != nil {
+	if err := checkHelperVersion(errOut, reply.GetMessage()); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -246,6 +246,20 @@ func buildSudoPkexecCmd(h *PrivilegeHelper, helperSubcmdArgs []string) *exec.Cmd
 	return exec.Command(tool, append([]string{aboxPath}, helperArgs...)...)
 }
 
+// checkHelperVersion runs privilege.CheckHelperVersion, printing a dev-build
+// skew warning to errOut (stderr if nil) instead of failing on it.
+func checkHelperVersion(errOut io.Writer, replyBody string) error {
+	err := privilege.CheckHelperVersion(replyBody)
+	if w, ok := errors.AsType[*privilege.HelperVersionWarning](err); ok {
+		if errOut == nil {
+			errOut = os.Stderr
+		}
+		fmt.Fprintf(errOut, "Warning: %s\n", w)
+		return nil
+	}
+	return err
+}
+
 // cleanStalePrivilegeSockets removes orphaned privilege helper sockets.
 // These can be left behind if abox is killed with SIGKILL or crashes.
 func cleanStalePrivilegeSockets(socketDir string) {
@@ -376,7 +390,7 @@ func (h *PrivilegeHelper) start() error {
 		h.cleanup()
 		return fmt.Errorf("helper ping failed: %w", err)
 	}
-	if err := privilege.CheckHelperVersion(reply.GetMessage()); err != nil {
+	if err := checkHelperVersion(h.errOut, reply.GetMessage()); err != nil {
 		h.cleanup()
 		return err
 	}

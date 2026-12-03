@@ -513,7 +513,7 @@ func (f *Factory) EgressClient() (rpc.EgressClient, error) {
 		if token == "" {
 			return nil, fmt.Errorf("%s is set but %s is not", EnvPrivilegeSocket, EnvPrivilegeToken)
 		}
-		helper, err := connectExternalHelper(socketPath, token)
+		helper, err := connectExternalHelper(f.IO.ErrOut, socketPath, token)
 		if err != nil {
 			return nil, err
 		}
