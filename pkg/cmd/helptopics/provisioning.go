@@ -33,6 +33,17 @@ OVERLAY
 
   Files are mounted at /tmp/abox/overlay (available as $ABOX_OVERLAY).
 
+LOGS
+  Script output (stdout and stderr) is appended to:
+
+    ~/.local/share/abox/instances/<name>/logs/provision.log
+
+  Each run starts with a "==== abox provision <time> (N script(s)) ====" header.
+  When "abox up" (or any other progress TUI) fails in an interactive terminal,
+  the TUI stays open so the output panel can be scrolled (up/down, pgup/pgdn,
+  g/G); press q, esc, or enter to exit. Set ABOX_TUI_HOLD=0 (or run with CI
+  set) to exit immediately instead, e.g. when automation runs abox under a pty.
+
 PROXY SETUP
   When network filtering is active, HTTP/HTTPS traffic goes through the abox
   proxy. Basic proxy variables (HTTP_PROXY, HTTPS_PROXY) are set automatically.

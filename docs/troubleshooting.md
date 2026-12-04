@@ -331,20 +331,29 @@ or its network didn't come up.
 
 **Resolution:**
 
-1. **Run in passive mode (allows all traffic):**
+1. **Read the full script output:** every run is appended to
+   `~/.local/share/abox/instances/dev/logs/provision.log`. When `abox up` fails in an
+   interactive terminal, the TUI stays open so you can scroll the output panel (↑/↓ or j/k,
+   PgUp/PgDn, g/G); press `q`, `Esc`, or `Enter` to exit. Set `ABOX_TUI_HOLD=0` (or `CI`)
+   to exit immediately instead.
+   ```bash
+   less -R ~/.local/share/abox/instances/dev/logs/provision.log
+   ```
+
+2. **Run in passive mode (allows all traffic):**
    ```bash
    abox net filter dev passive
    abox provision dev -s script.sh
    abox net filter dev active
    ```
 
-2. **Add required allowlist entries first:**
+3. **Add required allowlist entries first:**
    ```bash
    abox allowlist add dev "*.ubuntu.com"
    abox allowlist add dev "*.debian.org"
    ```
 
-3. **SSH in and debug manually:**
+4. **SSH in and debug manually:**
    ```bash
    abox ssh dev
    # Run script commands one by one
@@ -416,6 +425,7 @@ Key logs for troubleshooting:
 | `logs/http.log` | HTTP allow/block decisions |
 | `logs/monitor.log` | Tetragon events (when enabled) |
 | `logs/keys.log` | TLS session keys for `abox tap` decryption |
+| `logs/provision.log` | Provision script output (appended per run) |
 | `logs/*-service.log` | Daemon stderr logs |
 
 **Log rotation:** Log files are automatically rotated at 10MB with 3 backups kept (e.g., `dns.log`, `dns.log.1`, `dns.log.2`, `dns.log.3`).

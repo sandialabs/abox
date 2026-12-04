@@ -338,6 +338,10 @@ systemctl restart myservice
 
 ## Troubleshooting
 
+### Provision Logs
+
+All script output (stdout and stderr) is appended to `~/.local/share/abox/instances/<name>/logs/provision.log`, with a `==== abox provision <time> (N script(s)) ====` header at the start of each run. A failed run's error message includes the log path. When `abox up` (or any other progress TUI, such as `abox down`, `abox export`, `abox import`, `abox base pull`) fails in an interactive terminal, the TUI stays open with a scrollable output panel (↑/↓ or j/k, PgUp/PgDn, g/G, `v` to resize) until you press `q`, `Esc`, or `Enter`. Automation that runs abox under a pty with nobody watching (agent harnesses, `docker -t`, `script`) should set `ABOX_TUI_HOLD=0` to exit immediately on failure; the hold is also skipped when `CI` is set.
+
 ### Script Fails Silently
 
 Add `set -ex` at the start to see which command failed:

@@ -16,6 +16,7 @@ import (
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/internal/instance"
 	"github.com/sandialabs/abox/internal/logging"
+	"github.com/sandialabs/abox/internal/logutil"
 	"github.com/sandialabs/abox/internal/sshutil"
 	"github.com/sandialabs/abox/pkg/cmd/completion"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
@@ -109,29 +110,33 @@ func runProvision(opts *Options, name string) error {
 	sshUser := inst.GetUser()
 	w := opts.Factory.IO.Out
 
+	// Tee all provision output to logs/provision.log so failures can be
+	// inspected after the TUI (or terminal scrollback) is gone.
+	logPath := ""
+	if logW, err := openProvisionLog(paths, len(scriptPaths)); err != nil {
+		logging.Warn("failed to open provision log", "error", err, "path", paths.ProvisionLog)
+	} else {
+		defer func() { _ = logW.Close() }()
+		w = teeProvisionLog(w, logW, paths.ProvisionLog)
+		logPath = paths.ProvisionLog
+	}
+	withLogHint := func(err error) error {
+		if logPath != "" {
+			return fmt.Errorf("%w (full log: %s)", err, logPath)
+		}
+		return err
+	}
+
 	// Mount overlay directory if specified
 	if opts.Overlay != "" {
 		if err := mountOverlay(w, paths, sshUser, ip, opts.Overlay); err != nil {
-			return fmt.Errorf("failed to mount overlay: %w", err)
+			return withLogHint(fmt.Errorf("failed to mount overlay: %w", err))
 		}
 		defer unmountOverlay(w, paths, sshUser, ip)
 	}
 
-	// Run each script
-	hasOverlay := opts.Overlay != ""
-	for i, scriptPath := range scriptPaths {
-		if opts.OnScriptStart != nil {
-			opts.OnScriptStart(i)
-		}
-		if err := runScript(w, paths, inst, ip, hasOverlay, scriptPath); err != nil {
-			if opts.OnScriptDone != nil {
-				opts.OnScriptDone(i, err)
-			}
-			return err
-		}
-		if opts.OnScriptDone != nil {
-			opts.OnScriptDone(i, nil)
-		}
+	if err := runScripts(w, opts, paths, inst, ip, scriptPaths); err != nil {
+		return withLogHint(err)
 	}
 
 	if !opts.Brief {
@@ -141,6 +146,89 @@ func runProvision(opts *Options, name string) error {
 	logging.AuditInstance(name, logging.ActionProvision, "scripts", len(scriptPaths))
 
 	return nil
+}
+
+// runScripts runs each script in order, stopping at the first failure.
+func runScripts(w io.Writer, opts *Options, paths *config.Paths, inst *config.Instance, ip string, scriptPaths []string) error {
+	hasOverlay := opts.Overlay != ""
+	for i, scriptPath := range scriptPaths {
+		if opts.OnScriptStart != nil {
+			opts.OnScriptStart(i)
+		}
+		err := runScript(w, paths, inst, ip, hasOverlay, scriptPath)
+		if opts.OnScriptDone != nil {
+			opts.OnScriptDone(i, err)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// teeProvisionLog returns a writer that copies provision output to the log and
+// the console, and never returns an error. os/exec feeds it from an io.Copy
+// that stops for good on the first write error, so a failing console (EPIPE
+// under `abox provision dev | head`) must not surface: once the console fails
+// it is dropped and the remaining output still reaches the log, which is
+// exactly when the persisted log matters most. (Without a log, the console is
+// used directly and keeps its normal broken-pipe behavior.)
+func teeProvisionLog(console, log io.Writer, path string) io.Writer {
+	return io.MultiWriter(&bestEffortWriter{w: log, path: path}, &consoleWriter{w: console})
+}
+
+// consoleWriter forwards to the console until the first write error, then
+// drops all further output (warning once) while reporting success, so the
+// tee keeps feeding the provision log.
+//
+// Not safe for concurrent use (nor is bestEffortWriter): callers set the tee
+// as BOTH Stdout and Stderr of one exec.Cmd, which os/exec then serves from a
+// single copying goroutine. Give them distinct writers and this needs a mutex.
+type consoleWriter struct {
+	w      io.Writer
+	failed bool
+}
+
+func (c *consoleWriter) Write(p []byte) (int, error) {
+	if !c.failed {
+		if _, err := c.w.Write(p); err != nil {
+			c.failed = true
+			logging.Warn("console output failed; provision output continues to the log only", "error", err)
+		}
+	}
+	return len(p), nil
+}
+
+// bestEffortWriter swallows write errors from the provision log. Inside an
+// io.MultiWriter a failing log write (disk full, failed rotation) would
+// otherwise abort the ssh output copy, freezing console output and killing
+// ssh with a broken pipe.
+type bestEffortWriter struct {
+	w      io.Writer
+	path   string
+	warned bool
+}
+
+func (b *bestEffortWriter) Write(p []byte) (int, error) {
+	if _, err := b.w.Write(p); err != nil && !b.warned {
+		b.warned = true
+		logging.Warn("failed to write provision log", "error", err, "path", b.path)
+	}
+	return len(p), nil
+}
+
+// openProvisionLog opens the instance's provision log for appending and
+// writes a header separating this run from previous ones.
+func openProvisionLog(paths *config.Paths, numScripts int) (*logutil.RotateWriter, error) {
+	if err := os.MkdirAll(paths.LogsDir, 0o700); err != nil {
+		return nil, err
+	}
+	logW, err := logutil.NewRotateWriter(paths.ProvisionLog, logutil.DefaultRotateConfig())
+	if err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(logW, "==== abox provision %s (%d script(s)) ====\n", time.Now().Format(time.RFC3339), numScripts)
+	return logW, nil
 }
 
 func runScript(w io.Writer, paths *config.Paths, inst *config.Instance, ip string, hasOverlay bool, scriptPath string) error {
