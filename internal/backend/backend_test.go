@@ -101,3 +101,74 @@ var errPoolExhausted = &poolErr{}
 type poolErr struct{}
 
 func (*poolErr) Error() string { return "pool exhausted" }
+
+func TestVMStatePredicates(t *testing.T) {
+	tests := []struct {
+		state  backend.VMState
+		active bool
+		halted bool
+	}{
+		{backend.VMStateRunning, true, false},
+		{backend.VMStatePaused, true, false},
+		{backend.VMStateStopped, false, true},
+		{backend.VMStateCrashed, false, true},
+		{backend.VMStateShutdown, true, false},
+		{backend.VMStateUnknown, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(string(tt.state), func(t *testing.T) {
+			if got := tt.state.Active(); got != tt.active {
+				t.Errorf("Active() = %v, want %v", got, tt.active)
+			}
+			if got := tt.state.Halted(); got != tt.halted {
+				t.Errorf("Halted() = %v, want %v", got, tt.halted)
+			}
+		})
+	}
+}
+
+func TestEffectiveState(t *testing.T) {
+	tests := []struct {
+		name      string
+		state     backend.VMState
+		isRunning bool
+		want      backend.VMState
+	}{
+		// Unknown is the only state resolved via liveness (vfkit transitional).
+		{"unknown but alive", backend.VMStateUnknown, true, backend.VMStateRunning},
+		{"unknown and dead", backend.VMStateUnknown, false, backend.VMStateUnknown},
+		// Known states pass through regardless of liveness.
+		{"paused alive", backend.VMStatePaused, true, backend.VMStatePaused},
+		{"stopped but process lingers", backend.VMStateStopped, true, backend.VMStateStopped},
+		{"running", backend.VMStateRunning, true, backend.VMStateRunning},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vm := &mock.VMManager{
+				StateFunc:     func(string) backend.VMState { return tt.state },
+				IsRunningFunc: func(string) bool { return tt.isRunning },
+			}
+			if got := backend.EffectiveState(vm, "dev"); got != tt.want {
+				t.Errorf("EffectiveState = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// reasoningVM embeds mock.VMManager and implements backend.PauseReasoner.
+type reasoningVM struct {
+	*mock.VMManager
+	reason string
+}
+
+func (r reasoningVM) PauseReason(name string) string { return r.reason }
+
+func TestPauseReason(t *testing.T) {
+	if got := backend.PauseReason(&mock.VMManager{}, "dev"); got != "" {
+		t.Errorf("PauseReason on non-reasoner = %q, want empty", got)
+	}
+	vm := reasoningVM{VMManager: &mock.VMManager{}, reason: "I/O error"}
+	if got := backend.PauseReason(vm, "dev"); got != "I/O error" {
+		t.Errorf("PauseReason = %q, want %q", got, "I/O error")
+	}
+}

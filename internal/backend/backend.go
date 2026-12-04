@@ -133,6 +133,37 @@ type ToolRequirer interface {
 	RequiredTools() []Tool
 }
 
+// PauseReasoner is an optional interface implemented by VM managers that can
+// report why a VM is paused (e.g. libvirt's "I/O error" when the host disk
+// fills up). It is a separate interface (not part of VMManager) because only
+// some backends expose a pause reason; discover it by type assertion or via
+// the PauseReason helper.
+type PauseReasoner interface {
+	// PauseReason returns why the VM is paused, or "" when unknown.
+	PauseReason(name string) string
+}
+
+// PauseReason returns why a VM is paused, or "" if the backend can't say.
+func PauseReason(vm VMManager, name string) string {
+	if pr, ok := vm.(PauseReasoner); ok {
+		return pr.PauseReason(name)
+	}
+	return ""
+}
+
+// EffectiveState returns the VM's state with the per-backend blind spot
+// resolved: when State() is Unknown but the VM process is alive (a live vfkit
+// VM whose REST API reports an unmapped transitional state), it reports
+// Running. All other states are returned as-is. Command gates should use this
+// instead of hand-combining State() and IsRunning().
+func EffectiveState(vm VMManager, name string) VMState {
+	s := vm.State(name)
+	if s == VMStateUnknown && vm.IsRunning(name) {
+		return VMStateRunning
+	}
+	return s
+}
+
 // VMManager handles VM lifecycle operations.
 type VMManager interface {
 	// Create defines a new VM from the given spec.
@@ -147,6 +178,9 @@ type VMManager interface {
 
 	// ForceStop forcefully stops a running VM.
 	ForceStop(ctx context.Context, name string) error
+
+	// Resume resumes a paused VM (e.g. after a host I/O-error pause).
+	Resume(ctx context.Context, name string) error
 
 	// Remove removes a VM definition and optionally its storage.
 	Remove(ctx context.Context, name string) error
@@ -200,6 +234,17 @@ const (
 	VMStateCrashed  VMState = "crashed"
 	VMStateShutdown VMState = "shutdown"
 )
+
+// Active reports whether the VM occupies host resources (running, paused, or
+// still shutting down — an in-shutdown VM's process is alive and holds the disk).
+func (s VMState) Active() bool {
+	return s == VMStateRunning || s == VMStatePaused || s == VMStateShutdown
+}
+
+// Halted reports whether the VM process is gone (shut off or crashed).
+func (s VMState) Halted() bool {
+	return s == VMStateStopped || s == VMStateCrashed
+}
 
 // NetworkManager handles network lifecycle operations.
 type NetworkManager interface {

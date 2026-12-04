@@ -47,7 +47,7 @@ func NewCmdStart(f *factory.Factory, runF func(*Options) error) *cobra.Command {
 		Example: `  abox start dev                           # Start a single instance
   abox start dev staging                   # Start multiple instances`,
 		Args:              cobra.MinimumNArgs(1),
-		ValidArgsFunction: completion.Repeat(completion.StoppedInstances()),
+		ValidArgsFunction: completion.Repeat(completion.StartableInstances()),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.Names = args
 			if runF != nil {
@@ -90,20 +90,23 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 
 	w := opts.out()
 
-	// Check if already running
-	if be.VM().IsRunning(name) {
-		fmt.Fprintf(w, "Instance %q is already running.\n", name)
-		// Filter and monitor daemons can crash independently of the VM
-		// (panic, OOM, kill -9). Recover any that died so the user doesn't
-		// have to abox stop && abox start to get filtering back. Each
-		// start* call is a no-op when its daemon is alive.
-		if err := recoverDaemons(w, be, name, inst, paths, opts.Brief); err != nil {
-			return err
+	// A paused VM (e.g. QEMU's I/O-error pause when the host disk fills up) is
+	// still active: resume it instead of attempting a fresh boot, which would
+	// fail with "domain is already active". Checked via EffectiveState because
+	// on vfkit IsRunning (PID liveness) stays true while paused. An in-shutdown
+	// VM can be neither booted nor resumed.
+	switch backend.EffectiveState(be.VM(), name) { //nolint:exhaustive // other states fall through to the boot path below
+	case backend.VMStatePaused:
+		return startPausedVM(ctx, w, be, name, inst, paths, opts.Brief)
+	case backend.VMStateShutdown:
+		return &cmdutil.ErrHint{
+			Err:  fmt.Errorf("instance %q is still shutting down", name),
+			Hint: fmt.Sprintf("Wait for the shutdown to finish, then run `abox start %s` again.", name),
 		}
-		// User mounts/forwards can likewise die independently of the VM (sshfs
-		// or ssh killed); re-establish any that are gone. Warn-only.
-		reconcileUserResources(w, inst, paths, false)
-		return nil
+	}
+
+	if be.VM().IsRunning(name) {
+		return startRunningVM(w, be, name, inst, paths, opts.Brief)
 	}
 
 	// Instances created by an older abox still have host-global object names
@@ -140,7 +143,7 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 	// stop. Only when the guest is reachable: sshfs/ssh against an unreachable
 	// guest would hang. All failures are warnings; the start itself succeeded.
 	if ready {
-		reconcileUserResources(w, inst, paths, true)
+		reconcileUserResourcesFn(w, inst, paths, true)
 	} else {
 		warnSkippedReconcile(w, paths)
 	}
@@ -225,6 +228,81 @@ var (
 	startMonitorDaemonFn = startMonitorDaemon
 	applyFilteredFn      = instance.ApplyFiltered
 )
+
+// reconcileUserResourcesFn is a seam so tests can observe mount/forward
+// reconciliation without touching sshfs or ssh.
+var reconcileUserResourcesFn = reconcileUserResources
+
+// startRunningVM handles `abox start` on an already-running VM. Filter and
+// monitor daemons can crash independently of the VM (panic, OOM, kill -9):
+// recover any that died so the user doesn't have to abox stop && abox start to
+// get filtering back (each start* call is a no-op when its daemon is alive).
+// User mounts/forwards can likewise die independently (sshfs or ssh killed);
+// re-establish any that are gone. Warn-only.
+func startRunningVM(w io.Writer, be backend.Backend, name string, inst *config.Instance, paths *config.Paths, brief bool) error {
+	fmt.Fprintf(w, "Instance %q is already running.\n", name)
+	if err := recoverDaemons(w, be, name, inst, paths, brief); err != nil {
+		return err
+	}
+	reconcileUserResourcesFn(w, inst, paths, false)
+	return nil
+}
+
+// startPausedVM resumes a paused VM and brings everything that may have died
+// during the pause back: the filter/monitor daemons, and the user's mounts and
+// port forwards (sshfs and ssh tunnels often drop while the guest is
+// unresponsive). The guest kernel never rebooted, so forwards are reconciled
+// as on an already-running VM (freshBoot=false).
+func startPausedVM(ctx context.Context, w io.Writer, be backend.Backend, name string, inst *config.Instance, paths *config.Paths, brief bool) error {
+	if err := resumePausedVM(ctx, w, be, name); err != nil {
+		return err
+	}
+	if err := recoverDaemons(w, be, name, inst, paths, brief); err != nil {
+		return err
+	}
+	reconcileUserResourcesFn(w, inst, paths, false)
+	logging.AuditInstance(name, logging.ActionInstanceStart, "resumed", true)
+	return nil
+}
+
+// resumeRecheckDelay is how long resumePausedVM waits before re-checking the
+// VM state: an I/O-error pause recurs as soon as the guest retries the failed
+// write, so an immediate re-pause means the underlying condition (usually a
+// full host disk) persists. Var-seam so tests can skip the wait.
+var resumeRecheckDelay = time.Second
+
+// resumePausedVM resumes a paused VM and verifies it stayed running.
+func resumePausedVM(ctx context.Context, w io.Writer, be backend.Backend, name string) error {
+	fmt.Fprintf(w, "Instance %q is %s; resuming...\n", name, instance.PauseDetail(be.VM(), name))
+
+	if err := be.VM().Resume(ctx, name); err != nil {
+		return &cmdutil.ErrHint{
+			Err:  fmt.Errorf("failed to resume instance %q: %w", name, err),
+			Hint: fmt.Sprintf("Check host disk space (a full disk pauses the VM). Free space and retry, or run `abox stop --force %s`.", name),
+		}
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(resumeRecheckDelay):
+	}
+	switch state := be.VM().State(name); {
+	case state == backend.VMStatePaused:
+		return &cmdutil.ErrHint{
+			Err:  fmt.Errorf("instance %q paused again immediately after resume", name),
+			Hint: fmt.Sprintf("The host disk is likely still full. Free space, then run `abox start %s` again.", name),
+		}
+	case state.Halted():
+		// Resume was accepted but the VM died right after (e.g. the pending
+		// I/O error proved fatal). Don't report a successful resume.
+		return &cmdutil.ErrHint{
+			Err:  fmt.Errorf("instance %q exited immediately after resume (state: %s)", name, state),
+			Hint: fmt.Sprintf("Check host disk space and the VM logs, then run `abox start %s` to boot it again.", name),
+		}
+	}
+	return nil
+}
 
 // recoverDaemons restarts any filter or monitor daemons that died while the VM
 // was still running. It calls each startXxx wrapper, which is idempotent: alive

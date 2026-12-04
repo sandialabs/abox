@@ -78,12 +78,10 @@ func runRevert(ctx context.Context, opts *Options, name, snapshotName string) er
 		return fmt.Errorf("VM definition for instance %q not found", name)
 	}
 
-	// Check if VM is running
-	if be.VM().IsRunning(name) {
-		return &cmdutil.ErrHint{
-			Err:  fmt.Errorf("instance %q must be stopped to revert to a snapshot", name),
-			Hint: fmt.Sprintf("Run 'abox stop %s' first", name),
-		}
+	// Check VM is stopped (reverting under an active — even paused — domain
+	// would clobber its disk state on resume)
+	if err := instance.EnsureStopped(be.VM(), name); err != nil {
+		return err
 	}
 
 	// Check if snapshot exists

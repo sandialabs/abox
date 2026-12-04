@@ -589,6 +589,19 @@ func (m *VMManager) ForceStop(_ context.Context, name string) error {
 	return vmErr
 }
 
+// Resume resumes a paused VM via the vfkit REST API.
+func (m *VMManager) Resume(_ context.Context, name string) error {
+	inst, _, err := loadInstanceState(name)
+	if err != nil {
+		return fmt.Errorf("failed to load instance state: %w", err)
+	}
+	uri := restfulURI(inst)
+	if uri == "" {
+		return fmt.Errorf("no REST API URI recorded for instance %q; cannot resume", name)
+	}
+	return vfkit.RequestResume(uri)
+}
+
 // Remove ensures the VM is stopped and clears backend state.
 func (m *VMManager) Remove(_ context.Context, name string) error {
 	pidFile := vfkitPIDFile(name)

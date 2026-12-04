@@ -216,6 +216,13 @@ func (m *VMManager) isRunning(name string) (bool, error) {
 	return false, nil
 }
 
+// Resume resumes a paused VM. Unreachable in practice: vmrun does not report
+// a paused state, so State never returns VMStatePaused and no caller takes
+// the resume path for this backend.
+func (m *VMManager) Resume(ctx context.Context, name string) error {
+	return fmt.Errorf("the vmware backend cannot resume instance %q: vmrun does not report a paused state", name)
+}
+
 // resolvePath returns a canonical form of p for comparison: EvalSymlinks when it
 // succeeds, otherwise filepath.Clean. Portable (filepath only).
 func resolvePath(p string) string {

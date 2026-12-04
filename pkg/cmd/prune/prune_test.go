@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/iostreams"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 	"github.com/sandialabs/abox/pkg/cmdutil"
@@ -194,5 +195,25 @@ func TestFormatSize(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("formatSize(%d) = %q, want %q", tt.bytes, got, tt.want)
 		}
+	}
+}
+
+// TestIsStale_AgreesWithRemovalRecheck: every state isStale selects must pass
+// the !state.Active() recheck before removal, or `prune -n` promises removals
+// that `prune -f` always skips (e.g. a VM stuck in shutdown).
+func TestIsStale_AgreesWithRemovalRecheck(t *testing.T) {
+	for _, state := range []backend.VMState{
+		backend.VMStateRunning, backend.VMStatePaused, backend.VMStateShutdown,
+		backend.VMStateStopped, backend.VMStateCrashed, backend.VMStateUnknown,
+	} {
+		if isStale(state) && state.Active() {
+			t.Errorf("state %q is selected as stale but skipped as active on removal", state)
+		}
+	}
+	if !isStale(backend.VMStateStopped) || !isStale(backend.VMStateCrashed) {
+		t.Error("stopped and crashed VMs must be stale")
+	}
+	if isStale(backend.VMStateShutdown) || isStale(backend.VMStateUnknown) {
+		t.Error("in-shutdown and unknown VMs must not be stale")
 	}
 }

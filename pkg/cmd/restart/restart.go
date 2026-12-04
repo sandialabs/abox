@@ -38,7 +38,7 @@ Equivalent to running 'abox stop' followed by 'abox start'. Use after
   abox restart dev -f                      # Force stop, then start
   abox restart dev staging                 # Restart multiple instances`,
 		Args:              cobra.MinimumNArgs(1),
-		ValidArgsFunction: completion.Repeat(completion.RunningInstances()),
+		ValidArgsFunction: completion.Repeat(completion.StoppableInstances()),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.Names = args
 			if runF != nil {

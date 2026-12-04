@@ -188,6 +188,17 @@ func TestStateUnknownWhenVmrunFails(t *testing.T) {
 	}
 }
 
+func TestResumeUnsupported(t *testing.T) {
+	m := &VMManager{}
+	err := m.Resume(context.Background(), "dev")
+	if err == nil {
+		t.Fatal("Resume should error: vmrun has no paused state")
+	}
+	if !strings.Contains(err.Error(), `"dev"`) {
+		t.Errorf("error should name the instance: %v", err)
+	}
+}
+
 func TestStateUnknownWhenNotDefined(t *testing.T) {
 	setupPaths(t)
 	m := &VMManager{}

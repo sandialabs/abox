@@ -513,6 +513,16 @@ func StartDomain(name string) error {
 	return nil
 }
 
+// ResumeDomain resumes a paused libvirt domain.
+func ResumeDomain(name string) error {
+	logging.Debug("resuming libvirt domain", "domain", name)
+	_, err := virsh("resume", name)
+	if err != nil {
+		return fmt.Errorf("failed to resume domain: %w", err)
+	}
+	return nil
+}
+
 // StopDomain stops a libvirt domain gracefully.
 func StopDomain(name string) error {
 	logging.Debug("stopping libvirt domain", "domain", name)
@@ -718,6 +728,17 @@ func DomainState(name string) string {
 	output, err := virsh("domstate", name)
 	if err != nil {
 		return domStateUnknown
+	}
+	return strings.TrimSpace(output)
+}
+
+// DomainStateReason returns the state of a domain with its reason, e.g.
+// "paused (I/O error)" for a VM paused by a host disk-full condition.
+// Returns an empty string on error.
+func DomainStateReason(name string) string {
+	output, err := virsh("domstate", "--reason", name)
+	if err != nil {
+		return ""
 	}
 	return strings.TrimSpace(output)
 }

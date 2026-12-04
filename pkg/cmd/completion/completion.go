@@ -45,20 +45,43 @@ func Instances(filter func(name string) bool) ArgCompleter {
 }
 
 // Filter helpers
-func isRunning(name string) bool {
+func backendFor(name string) (backend.Backend, error) {
 	be, err := backend.ForInstance(&instanceRef{name})
 	if err != nil {
 		// Fall back to auto-detect
-		be, err = backend.AutoDetect()
-		if err != nil {
-			return false
-		}
+		return backend.AutoDetect()
+	}
+	return be, nil
+}
+
+func isRunning(name string) bool {
+	be, err := backendFor(name)
+	if err != nil {
+		return false
 	}
 	return be.VM().IsRunning(name)
 }
 
-func isStopped(name string) bool {
-	return !isRunning(name)
+// isStartable mirrors start's gate: start boots a stopped VM or resumes a
+// paused one, but can do nothing with a running or in-shutdown VM.
+func isStartable(name string) bool {
+	be, err := backendFor(name)
+	if err != nil {
+		return false
+	}
+	s := backend.EffectiveState(be.VM(), name)
+	return s != backend.VMStateRunning && s != backend.VMStateShutdown
+}
+
+// isStoppable mirrors stop's gate: an active (running/paused/in-shutdown) VM
+// is stopped, and a crashed one gets its leftovers cleaned up.
+func isStoppable(name string) bool {
+	be, err := backendFor(name)
+	if err != nil {
+		return false
+	}
+	s := backend.EffectiveState(be.VM(), name)
+	return s.Active() || s == backend.VMStateCrashed
 }
 
 // instanceRef implements the interface needed by backend.ForInstance
@@ -75,9 +98,10 @@ func (i *instanceRef) GetBackend() string {
 }
 
 // Convenience wrappers
-func AllInstances() ArgCompleter     { return Instances(nil) }
-func RunningInstances() ArgCompleter { return Instances(isRunning) }
-func StoppedInstances() ArgCompleter { return Instances(isStopped) }
+func AllInstances() ArgCompleter       { return Instances(nil) }
+func RunningInstances() ArgCompleter   { return Instances(isRunning) }
+func StartableInstances() ArgCompleter { return Instances(isStartable) }
+func StoppableInstances() ArgCompleter { return Instances(isStoppable) }
 
 // Values completes from a fixed list of strings.
 func Values(values ...string) ArgCompleter {

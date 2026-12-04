@@ -120,12 +120,9 @@ func runExport(ctx context.Context, opts *Options, name, outputPath string) erro
 		return fmt.Errorf("failed to get backend: %w", err)
 	}
 
-	// Check VM is stopped
-	if be.VM().IsRunning(name) {
-		return &cmdutil.ErrHint{
-			Err:  fmt.Errorf("instance %q is running", name),
-			Hint: "Stop it first: abox stop " + name,
-		}
+	// Check VM is stopped (a paused VM still holds the disk open and dirty)
+	if err := instance.EnsureStopped(be.VM(), name); err != nil {
+		return err
 	}
 
 	// Determine output path

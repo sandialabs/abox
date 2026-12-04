@@ -10,7 +10,6 @@ import (
 	"github.com/sandialabs/abox/internal/validation"
 	"github.com/sandialabs/abox/pkg/cmd/completion"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
-	"github.com/sandialabs/abox/pkg/cmdutil"
 
 	"github.com/spf13/cobra"
 )
@@ -83,12 +82,10 @@ func runCreate(ctx context.Context, f *factory.Factory, name, snapshotName strin
 		return fmt.Errorf("VM definition for instance %q not found", name)
 	}
 
-	// Check if VM is running
-	if be.VM().IsRunning(name) {
-		return &cmdutil.ErrHint{
-			Err:  fmt.Errorf("instance %q must be stopped to create a snapshot", name),
-			Hint: fmt.Sprintf("Run 'abox stop %s' first", name),
-		}
+	// Check VM is stopped (a paused VM is still an active domain; snapshotting
+	// it would capture a different artifact than the offline snapshot promised)
+	if err := instance.EnsureStopped(be.VM(), name); err != nil {
+		return err
 	}
 
 	// Generate snapshot name if not provided

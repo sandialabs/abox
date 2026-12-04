@@ -36,7 +36,7 @@ func NewCmdPrune(f *factory.Factory, runF func(*Options) error) *cobra.Command {
 		Long: `Remove stale instances and unused base images to reclaim disk space.
 
 Refuses to run unless -f (--force) or -n (--dry-run) is given.
-Removes stopped, shutdown, and crashed instances plus base images
+Removes stopped and crashed instances plus base images
 not referenced by any instance.`,
 		Example: `  abox prune -n          # Preview what would be removed
   abox prune -f          # Remove stale instances and unused images`,
@@ -100,12 +100,15 @@ func runPrune(ctx context.Context, opts *Options) error {
 	return nil
 }
 
-// isStale returns true if the VM state indicates the instance is not actively used.
+// isStale returns true if the VM process is gone (shut off or crashed). An
+// in-shutdown VM is still active and holds its disk, so it is not stale; this
+// must agree with the state.Active() recheck before removal, or dry-run would
+// list instances that the real run then always skips.
 func isStale(state backend.VMState) bool {
-	return state == backend.VMStateStopped || state == backend.VMStateShutdown || state == backend.VMStateCrashed
+	return state.Halted()
 }
 
-// findStaleInstances returns instance names whose VMs are stopped, shutdown, or crashed.
+// findStaleInstances returns instance names whose VMs are stopped or crashed.
 func findStaleInstances(opts *Options, names []string) []string {
 	var stopped []string
 	var backendErrors int
@@ -160,7 +163,7 @@ func pruneInstances(ctx context.Context, opts *Options) (bool, int, error) {
 		// Re-check state to avoid removing an instance started since discovery.
 		if be, err := opts.Factory.BackendFor(name); err == nil {
 			state := be.VM().State(name)
-			if state == backend.VMStateRunning || state == backend.VMStatePaused {
+			if state.Active() {
 				fmt.Fprintf(opts.Factory.IO.ErrOut, "  skipping %s: state changed to %s\n", name, state)
 				continue
 			}

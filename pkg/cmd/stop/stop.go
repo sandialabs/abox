@@ -41,7 +41,7 @@ func NewCmdStop(f *factory.Factory, runF func(*Options) error) *cobra.Command {
   abox stop dev -f                         # Force stop immediately
   abox stop dev staging                    # Stop multiple instances`,
 		Args:              cobra.MinimumNArgs(1),
-		ValidArgsFunction: completion.Repeat(completion.RunningInstances()),
+		ValidArgsFunction: completion.Repeat(completion.StoppableInstances()),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.Names = args
 			if runF != nil {
@@ -80,15 +80,24 @@ func runStop(ctx context.Context, opts *Options, name string) error {
 		return fmt.Errorf("failed to get backend: %w", err)
 	}
 
-	if !be.VM().IsRunning(name) {
+	// Gate on EffectiveState, not just IsRunning: a paused VM (e.g. QEMU's
+	// I/O-error pause when the host disk fills up) and an in-shutdown VM are
+	// still active but IsRunning-false on libvirt — without the state check
+	// stop would claim "not running" and leave the VM, daemons, and egress
+	// rules in place.
+	state := backend.EffectiveState(be.VM(), name)
+	paused := state == backend.VMStatePaused
+	crashed := state == backend.VMStateCrashed
+
+	if !state.Active() && !crashed {
 		// Filter/monitor daemons can outlive the VM (a failed start leaves them
 		// behind after force-stopping it; out-of-band VM death doesn't reap them).
 		// Reap only the daemons, never egress enforcement: if the backend's view
 		// is wrong and the VM is actually running, dead filters fail closed (no
 		// DNS, no proxy) whereas removed egress rules would fail open. Leftover
 		// rules on a stopped VM are inert and replaced on the next start. Require
-		// a positively shut-off state so a paused domain keeps its filters.
-		if be.VM().State(name) == backend.VMStateStopped && leftoverDaemons(paths) {
+		// a positively shut-off state so an unreadable VM keeps its filters.
+		if state == backend.VMStateStopped && leftoverDaemons(paths) {
 			fmt.Fprintf(w, "Instance %q is not running; stopping leftover daemons.\n", name)
 			stopDaemons(w, inst, name, true)
 			logging.AuditInstance(name, logging.ActionInstanceStop, "leftover_daemons", true)
@@ -98,19 +107,40 @@ func runStop(ctx context.Context, opts *Options, name string) error {
 		return nil
 	}
 
-	// Allow the vmnet-helper teardown (inside stopVM, on macOS ≤15) to prompt for a
-	// password when attached to a terminal, so stop can kill the root-owned helper
-	// without a passwordless-kill sudoers grant. No-op off macOS / on a non-TTY.
-	opts.Factory.ConfigureInteractiveHelperSignaling()
+	if state.Active() {
+		// Allow the vmnet-helper teardown (inside stopVM, on macOS ≤15) to prompt for a
+		// password when attached to a terminal, so stop can kill the root-owned helper
+		// without a passwordless-kill sudoers grant. No-op off macOS / on a non-TTY.
+		opts.Factory.ConfigureInteractiveHelperSignaling()
 
-	if err := stopVM(ctx, w, be, name, opts.Force); err != nil {
-		return err
+		if err := stopVM(ctx, w, be, name, opts.Force, paused); err != nil {
+			return err
+		}
+	} else {
+		// Crashed: the VM process is already gone (e.g. vfkit died leaving a
+		// stale PID file), but backend leftovers and the filter daemons/egress
+		// rules may remain — exactly what stop exists to tear down. ForceStop
+		// is best-effort cleanup here: virsh destroy clears a crashed libvirt
+		// domain; on vfkit it removes the stale PID file and stops a leaked
+		// vmnet-helper.
+		fmt.Fprintf(w, "VM for instance %q is not running (crashed); cleaning up...\n", name)
+		opts.Factory.ConfigureInteractiveHelperSignaling()
+		if err := be.VM().ForceStop(ctx, name); err != nil {
+			// Surface the failure but still tear down daemons/egress below —
+			// partial cleanup beats none.
+			fmt.Fprintf(w, "Warning: failed to clean up crashed VM leftovers: %v\n", err)
+			logging.Warn("failed to clean up crashed VM", "instance", name, "error", err)
+		}
 	}
 
 	cleanupAfterStop(ctx, w, opts, inst, name)
 
 	if !opts.Brief {
-		fmt.Fprintf(w, "\nInstance %q stopped.\n", name)
+		if crashed {
+			fmt.Fprintf(w, "\nInstance %q cleaned up.\n", name)
+		} else {
+			fmt.Fprintf(w, "\nInstance %q stopped.\n", name)
+		}
 	}
 
 	logging.AuditInstance(name, logging.ActionInstanceStop,
@@ -131,7 +161,7 @@ func leftoverDaemons(paths *config.Paths) bool {
 var daemonAliveFn = daemon.AliveByPIDFile
 
 // stopVM stops the VM either forcefully or gracefully with a timeout fallback.
-func stopVM(ctx context.Context, w io.Writer, be backend.Backend, name string, force bool) error {
+func stopVM(ctx context.Context, w io.Writer, be backend.Backend, name string, force, paused bool) error {
 	if force {
 		fmt.Fprintln(w, "Force stopping VM...")
 		if err := be.VM().ForceStop(ctx, name); err != nil {
@@ -139,31 +169,78 @@ func stopVM(ctx context.Context, w io.Writer, be backend.Backend, name string, f
 		}
 		return nil
 	}
-	return gracefulStop(ctx, w, be, name)
+	return gracefulStop(ctx, w, be, name, paused)
+}
+
+// stopPollInterval is the delay between graceful-shutdown state polls.
+// Var-seam so tests can exercise the 60-iteration timeout without waiting.
+var stopPollInterval = time.Second
+
+// resumeForShutdown resumes a paused guest so it can process the ACPI shutdown
+// event. Returns done=true when the stop is already complete (the VM could not
+// be resumed and was force-stopped instead) and the caller should not proceed
+// with the graceful path.
+func resumeForShutdown(ctx context.Context, w io.Writer, be backend.Backend, name string) (done bool, err error) {
+	fmt.Fprintf(w, "Instance %q is %s; resuming for graceful shutdown...\n", name, instance.PauseDetail(be.VM(), name))
+	if err := be.VM().Resume(ctx, name); err != nil {
+		// The caller's paused snapshot may be stale: if something resumed
+		// the VM concurrently, Resume errors but the guest is healthy —
+		// continue with the graceful path instead of hard-killing it.
+		if be.VM().State(name) != backend.VMStatePaused {
+			fmt.Fprintf(w, "Resume failed (%v) but the VM is no longer paused; continuing...\n", err)
+			return false, nil
+		}
+		// Still paused (e.g. the host disk is still full): graceful shutdown
+		// is impossible and force-stop is the only way down.
+		fmt.Fprintf(w, "Could not resume (%v); force stopping...\n", err)
+		if err := be.VM().ForceStop(ctx, name); err != nil {
+			return true, fmt.Errorf("failed to force stop VM: %w", err)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // gracefulStop attempts a graceful shutdown with a 60-second timeout, then force-stops.
-func gracefulStop(ctx context.Context, w io.Writer, be backend.Backend, name string) error {
+func gracefulStop(ctx context.Context, w io.Writer, be backend.Backend, name string, paused bool) error {
+	if paused {
+		if done, err := resumeForShutdown(ctx, w, be, name); done {
+			return err
+		}
+	}
+
 	fmt.Fprint(w, "Stopping VM (graceful shutdown)")
 	if err := be.VM().Stop(ctx, name); err != nil {
+		// The guest may have halted in the window since the caller's state
+		// snapshot — e.g. it died right after being resumed because the pending
+		// I/O error proved fatal. Shutdown already happened; proceed to the
+		// daemon/egress cleanup instead of failing the stop.
+		if be.VM().State(name).Halted() {
+			fmt.Fprintln(w)
+			fmt.Fprintln(w, "VM already exited.")
+			return nil
+		}
 		return fmt.Errorf("failed to stop VM: %w", err)
 	}
 
+	// Poll Halted() rather than !IsRunning: a guest that re-pauses mid-shutdown
+	// (disk filled up again) is neither running nor halted, and must fall
+	// through to the force-stop below instead of being reported as stopped.
 	for range 60 {
 		select {
 		case <-ctx.Done():
 			fmt.Fprintln(w)
 			return ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(stopPollInterval):
 		}
 		fmt.Fprint(w, ".")
-		if !be.VM().IsRunning(name) {
+		if be.VM().State(name).Halted() {
 			break
 		}
 	}
 	fmt.Fprintln(w)
 
-	if be.VM().IsRunning(name) {
+	if !be.VM().State(name).Halted() {
 		fmt.Fprintln(w, "Graceful shutdown timed out, forcing stop...")
 		if err := be.VM().ForceStop(ctx, name); err != nil {
 			return fmt.Errorf("failed to force stop VM: %w", err)

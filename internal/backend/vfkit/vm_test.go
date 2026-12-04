@@ -155,6 +155,17 @@ func TestRestfulURI(t *testing.T) {
 var uuidV4Re = regexp.MustCompile(
 	`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
+func TestResume_NoRESTURI(t *testing.T) {
+	// An instance saved without a REST port has no way to receive the Resume
+	// state change; the error must say so rather than silently no-op.
+	setupStartInstance(t)
+	m := &VMManager{}
+	err := m.Resume(context.Background(), "startvm")
+	if err == nil || !strings.Contains(err.Error(), "cannot resume") {
+		t.Fatalf("expected a no-REST-URI error, got %v", err)
+	}
+}
+
 func TestGenerateUUID(t *testing.T) {
 	seen := make(map[string]bool)
 	for range 100 {

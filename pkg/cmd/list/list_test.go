@@ -1,6 +1,7 @@
 package list
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/sandialabs/abox/internal/iostreams"
@@ -52,5 +53,32 @@ func TestNewCmdList_Default(t *testing.T) {
 	}
 	if gotOpts.Factory != f {
 		t.Error("expected Factory to be the one passed to NewCmdList")
+	}
+}
+
+func TestColorizeState(t *testing.T) {
+	f := &factory.Factory{ColorScheme: cmdutil.NewColorScheme(true)}
+	tests := []struct {
+		state string
+		want  string // expected ANSI color code, "" for uncolored
+	}{
+		{"running", "32"},
+		{"stopped", "31"},
+		{"paused", "33"},
+		{"unknown", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.state, func(t *testing.T) {
+			got := colorizeState(f, tt.state)
+			if tt.want == "" {
+				if got != tt.state {
+					t.Errorf("colorizeState(%q) = %q, want uncolored", tt.state, got)
+				}
+				return
+			}
+			if !strings.Contains(got, "\x1b["+tt.want+"m") {
+				t.Errorf("colorizeState(%q) = %q, want color code %s", tt.state, got, tt.want)
+			}
+		})
 	}
 }
