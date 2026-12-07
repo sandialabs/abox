@@ -23,8 +23,7 @@ func writeBox(t *testing.T, content string) string {
 
 // hintFromErr returns the remediation hint the CLI would render below err.
 func hintFromErr(err error) string {
-	var h *errhint.ErrHint
-	if errors.As(err, &h) {
+	if h, ok := errors.AsType[*errhint.ErrHint](err); ok {
 		return h.Hint
 	}
 	return ""

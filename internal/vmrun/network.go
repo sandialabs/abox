@@ -322,8 +322,6 @@ var errUplinkForbidden = errors.New("uplink directive forbidden")
 // as SUBSTRINGS so "--nat", "nat=yes", and "connectionType=nat" are all caught,
 // not just bare tokens. "uplink"/"connectiontype" are included because an uplink
 // could be enabled by a verb that never literally contains "nat"/"bridge".
-//
-//nolint:goconst // a security denylist reads clearer as bare literals than named constants
 var uplinkTokens = []string{"nat", "bridge", "bridged", "uplink", "connectiontype"}
 
 // assertNoUplink is a defense-in-depth guard that FAILS CLOSED if any command

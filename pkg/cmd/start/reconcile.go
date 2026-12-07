@@ -114,49 +114,55 @@ func reconcileForwards(w io.Writer, inst *config.Instance, paths *config.Paths, 
 	}
 
 	for _, f := range forwards.Forwards {
-		pid, ok, err := findLiveTunnelPIDFn(inst.GetUser(), inst.IPAddress, f)
-		if err != nil {
-			// Can't tell whether the tunnel is live; starting another could
-			// duplicate it.
-			fmt.Fprintf(w, "  Warning: could not check forward for host port %d: %v\n", f.HostPort, err)
-			continue
-		}
-		if ok && freshBoot {
-			// Exact argv + uid + target match (see FindLiveTunnelPID), so pid
-			// is this forward's own pre-boot tunnel.
-			if err := terminateTunnelFn(pid, inst.GetUser(), inst.IPAddress, f); err != nil {
-				fmt.Fprintf(w, "  Warning: could not stop stale tunnel (pid %d) for host port %d: %v\n", pid, f.HostPort, err)
-				continue
-			}
-			ok = false
-		}
-		if ok {
-			if pid == f.PID {
-				continue // tunnel alive and record accurate
-			}
-			// Tunnel alive under a different PID (record went stale).
-			if err := fwdshared.UpdateForwardPID(paths.Instance, f.HostPort, pid); err != nil {
-				fmt.Fprintf(w, "  Warning: could not update forward record for host port %d: %v\n", f.HostPort, err)
-			}
-			continue
-		}
+		reconcileForward(w, inst, paths, f, freshBoot)
+	}
+}
 
-		pid, err = startTunnelFn(paths, inst.GetUser(), inst.IPAddress, f)
-		if err != nil {
-			// Keep the record: `abox forward remove` is the explicit cleanup.
-			fmt.Fprintf(w, "  Warning: could not re-establish forward for host port %d: %v\n", f.HostPort, err)
-			continue
+// reconcileForward applies the reconcileForwards policy to a single recorded
+// forward.
+func reconcileForward(w io.Writer, inst *config.Instance, paths *config.Paths, f fwdshared.ForwardEntry, freshBoot bool) {
+	pid, ok, err := findLiveTunnelPIDFn(inst.GetUser(), inst.IPAddress, f)
+	if err != nil {
+		// Can't tell whether the tunnel is live; starting another could
+		// duplicate it.
+		fmt.Fprintf(w, "  Warning: could not check forward for host port %d: %v\n", f.HostPort, err)
+		return
+	}
+	if ok && freshBoot {
+		// Exact argv + uid + target match (see FindLiveTunnelPID), so pid
+		// is this forward's own pre-boot tunnel.
+		if err := terminateTunnelFn(pid, inst.GetUser(), inst.IPAddress, f); err != nil {
+			fmt.Fprintf(w, "  Warning: could not stop stale tunnel (pid %d) for host port %d: %v\n", pid, f.HostPort, err)
+			return
 		}
+		ok = false
+	}
+	if ok {
+		if pid == f.PID {
+			return // tunnel alive and record accurate
+		}
+		// Tunnel alive under a different PID (record went stale).
 		if err := fwdshared.UpdateForwardPID(paths.Instance, f.HostPort, pid); err != nil {
 			fmt.Fprintf(w, "  Warning: could not update forward record for host port %d: %v\n", f.HostPort, err)
 		}
-		if f.Reverse {
-			// A reverse forward lets the guest reach a host service; flag its
-			// automatic re-opening rather than reporting it like a plain forward.
-			fmt.Fprintf(w, "  Warning: re-opened reverse forward guest:%d -> host:%d (pid %d); the guest can reach this host port\n", f.GuestPort, f.HostPort, pid)
-		} else {
-			fmt.Fprintf(w, "  Re-established forward localhost:%d -> guest:%d (pid %d)\n", f.HostPort, f.GuestPort, pid)
-		}
+		return
+	}
+
+	pid, err = startTunnelFn(paths, inst.GetUser(), inst.IPAddress, f)
+	if err != nil {
+		// Keep the record: `abox forward remove` is the explicit cleanup.
+		fmt.Fprintf(w, "  Warning: could not re-establish forward for host port %d: %v\n", f.HostPort, err)
+		return
+	}
+	if err := fwdshared.UpdateForwardPID(paths.Instance, f.HostPort, pid); err != nil {
+		fmt.Fprintf(w, "  Warning: could not update forward record for host port %d: %v\n", f.HostPort, err)
+	}
+	if f.Reverse {
+		// A reverse forward lets the guest reach a host service; flag its
+		// automatic re-opening rather than reporting it like a plain forward.
+		fmt.Fprintf(w, "  Warning: re-opened reverse forward guest:%d -> host:%d (pid %d); the guest can reach this host port\n", f.GuestPort, f.HostPort, pid)
+	} else {
+		fmt.Fprintf(w, "  Re-established forward localhost:%d -> guest:%d (pid %d)\n", f.HostPort, f.GuestPort, pid)
 	}
 }
 

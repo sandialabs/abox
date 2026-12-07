@@ -13,8 +13,7 @@ func TestErrCancel(t *testing.T) {
 	if err.Error() != "cancelled" {
 		t.Fatalf("unexpected message: %s", err.Error())
 	}
-	var target *cmdutil.ErrCancel
-	if !errors.As(err, &target) {
+	if _, ok := errors.AsType[*cmdutil.ErrCancel](err); !ok {
 		t.Fatal("errors.As should match ErrCancel")
 	}
 }
@@ -24,8 +23,7 @@ func TestErrSilent(t *testing.T) {
 	if err.Error() != "silent error" {
 		t.Fatalf("unexpected message: %s", err.Error())
 	}
-	var target *cmdutil.ErrSilent
-	if !errors.As(err, &target) {
+	if _, ok := errors.AsType[*cmdutil.ErrSilent](err); !ok {
 		t.Fatal("errors.As should match ErrSilent")
 	}
 }
@@ -36,8 +34,7 @@ func TestErrFlag(t *testing.T) {
 	if err.Error() != "bad flag value" {
 		t.Fatalf("unexpected message: %s", err.Error())
 	}
-	var target *cmdutil.ErrFlag
-	if !errors.As(err, &target) {
+	if _, ok := errors.AsType[*cmdutil.ErrFlag](err); !ok {
 		t.Fatal("errors.As should match ErrFlag")
 	}
 	if !errors.Is(err, inner) {
@@ -50,8 +47,7 @@ func TestFlagErrorf(t *testing.T) {
 	if err.Error() != `invalid value "abc" for --count` {
 		t.Fatalf("unexpected message: %s", err.Error())
 	}
-	var target *cmdutil.ErrFlag
-	if !errors.As(err, &target) {
+	if _, ok := errors.AsType[*cmdutil.ErrFlag](err); !ok {
 		t.Fatal("FlagErrorf should return *ErrFlag")
 	}
 }
@@ -84,8 +80,7 @@ func TestMutuallyExclusive_Two(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for two flags set")
 	}
-	var target *cmdutil.ErrFlag
-	if !errors.As(err, &target) {
+	if _, ok := errors.AsType[*cmdutil.ErrFlag](err); !ok {
 		t.Fatal("MutuallyExclusive should return *ErrFlag")
 	}
 	if err.Error() != "specify only one of --json or --template" {
@@ -127,8 +122,7 @@ func TestErrHint(t *testing.T) {
 func TestErrHint_Wrapped(t *testing.T) {
 	inner := fmt.Errorf("read failed: %w", fmt.Errorf("permission denied"))
 	var err error = &cmdutil.ErrHint{Err: inner, Hint: "Check file permissions"}
-	var target *cmdutil.ErrHint
-	if !errors.As(err, &target) {
+	if _, ok := errors.AsType[*cmdutil.ErrHint](err); !ok {
 		t.Fatal("errors.As should match ErrHint through wrapping")
 	}
 }
@@ -138,8 +132,7 @@ func TestNoResultsError(t *testing.T) {
 	if err.Error() != "no instances found" {
 		t.Fatalf("unexpected message: %s", err.Error())
 	}
-	var target *cmdutil.NoResultsError
-	if !errors.As(err, &target) {
+	if _, ok := errors.AsType[*cmdutil.NoResultsError](err); !ok {
 		t.Fatal("errors.As should match NoResultsError")
 	}
 }

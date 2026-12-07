@@ -108,8 +108,7 @@ func TestEditSubnet_SameSubnetIsFlagError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error when the new subnet equals the current one")
 	}
-	var flagErr *cmdutil.ErrFlag
-	if !errors.As(err, &flagErr) {
+	if _, ok := errors.AsType[*cmdutil.ErrFlag](err); !ok {
 		t.Errorf("expected an ErrFlag, got %T: %v", err, err)
 	}
 	if !strings.Contains(err.Error(), "subnet is already 10.10.10.0/24") {
