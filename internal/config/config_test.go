@@ -63,7 +63,8 @@ func TestGenerateBridgeName_Golden(t *testing.T) {
 
 func TestGenerateBridgeName_Deterministic(t *testing.T) {
 	// Same (uid, name) always produces the same output.
-	if GenerateBridgeName(1000, "verylonginstancename") != GenerateBridgeName(1000, "verylonginstancename") {
+	first, second := GenerateBridgeName(1000, "verylonginstancename"), GenerateBridgeName(1000, "verylonginstancename")
+	if first != second {
 		t.Error("GenerateBridgeName not deterministic")
 	}
 }

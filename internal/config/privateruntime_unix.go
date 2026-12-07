@@ -46,6 +46,6 @@ func assertPrivateFallbackDir(dir string) error {
 		return fmt.Errorf("private runtime directory %s is a symlink (another user may have planted it); set XDG_RUNTIME_DIR, or remove the entry (needs root under a sticky /tmp)", dir)
 	}
 	return assertOwnedPrivateDir(info, 0o077,
-		fmt.Sprintf("private runtime directory %s", dir),
+		"private runtime directory "+dir,
 		"set XDG_RUNTIME_DIR, or remove the entry (needs root under a sticky /tmp)")
 }

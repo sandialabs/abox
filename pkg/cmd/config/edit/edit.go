@@ -286,6 +286,10 @@ func editSubnet(ctx context.Context, opts *Options, be backend.Backend, inst *co
 	// is the host-to-guest address (SSH, forwards, mounts), so it must track the
 	// subnet.
 	inst.IPAddress = config.DeriveHostIP(gateway)
+	// An explicitly chosen subnet is pinned, exactly like create --subnet: a
+	// cross-user conflict on start must surface as an error, never silently
+	// re-allocate (see instance.CreateNetworkWithRetry).
+	inst.SubnetPinned = true
 
 	return fmt.Sprintf("subnet: %s -> %s (guest IP %s, applied on next start)", oldSubnet, inst.Subnet, inst.IPAddress), nil
 }

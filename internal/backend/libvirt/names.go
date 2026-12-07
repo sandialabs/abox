@@ -79,35 +79,9 @@ func (b *Backend) UpgradeResourceNames(ctx context.Context, inst *config.Instanc
 	// defined under the old name would leave a same-disk domain or a
 	// subnet-claiming network behind, so an unanswerable probe aborts the
 	// upgrade (nothing changed; the next start retries).
-	domainOwned := false
-	domainExists, err := virsh.DomainDefined(oldVM)
+	domainOwned, err := probeLegacyDomain(inst, paths, oldVM)
 	if err != nil {
-		return false, fmt.Errorf("cannot verify legacy-named domain exists during name upgrade of %q: %w", inst.Name, err)
-	}
-	if domainExists {
-		disks, err := virsh.DomainDiskPaths(oldVM)
-		if err != nil {
-			return false, fmt.Errorf("cannot verify ownership of legacy-named domain during name upgrade of %q: %w", inst.Name, err)
-		}
-		domainOwned = slices.Contains(disks, paths.Disk)
-		if !domainOwned {
-			logging.Warn("legacy-named domain does not use this instance's disk (likely another user's same-named instance); leaving it alone",
-				"instance", inst.Name, "domain", oldVM, "disk", paths.Disk)
-		}
-	}
-
-	if domainOwned {
-		// Positively shut off, not merely "not running": a paused/pmsuspended
-		// domain is an active qemu still holding the disk, and a transient
-		// domstate error must not green-light the teardown either.
-		if !virsh.DomainIsShutOff(oldVM) {
-			return false, fmt.Errorf("cannot upgrade resource names of %q while its VM (%s) is not shut off (state: %s)",
-				inst.Name, oldVM, virsh.DomainState(oldVM))
-		}
-		if virsh.DomainHasSnapshots(oldVM) {
-			return false, fmt.Errorf("cannot upgrade resource names of %q: domain %s has snapshots, which do not survive the rename; "+
-				"delete them first (`abox snapshot delete`) and start again", inst.Name, oldVM)
-		}
+		return false, err
 	}
 
 	// The network/rules teardown targets inst.Bridge directly, so first require
@@ -131,15 +105,8 @@ func (b *Backend) UpgradeResourceNames(ctx context.Context, inst *config.Instanc
 	// leftover rules attributable to this instance's own past runs.
 	networkExists, networkOwned := false, false
 	if bridgeIsLegacyName {
-		networkExists, err = virsh.NetworkDefined(oldBridge)
-		if err != nil {
-			return false, fmt.Errorf("cannot verify legacy-named network exists during name upgrade of %q: %w", inst.Name, err)
-		}
-		if networkExists {
-			networkOwned, err = networkDeclaresSubnet(oldBridge, inst.Subnet)
-			if err != nil {
-				return false, fmt.Errorf("cannot verify ownership of legacy-named network during name upgrade of %q: %w", inst.Name, err)
-			}
+		if networkExists, networkOwned, err = probeLegacyNetwork(inst, oldBridge); err != nil {
+			return false, err
 		}
 	}
 
@@ -184,6 +151,60 @@ func (b *Backend) UpgradeResourceNames(ctx context.Context, inst *config.Instanc
 	return true, nil
 }
 
+// probeLegacyDomain reports whether the legacy-named domain oldVM exists and is
+// this instance's (one of its disks is paths.Disk). An owned domain must also be
+// positively shut off and snapshot-free before UpgradeResourceNames may tear it
+// down. Every probe fails closed; see UpgradeResourceNames.
+func probeLegacyDomain(inst *config.Instance, paths *config.Paths, oldVM string) (bool, error) {
+	domainExists, err := virsh.DomainDefined(oldVM)
+	if err != nil {
+		return false, fmt.Errorf("cannot verify legacy-named domain exists during name upgrade of %q: %w", inst.Name, err)
+	}
+	if !domainExists {
+		return false, nil
+	}
+	disks, err := virsh.DomainDiskPaths(oldVM)
+	if err != nil {
+		return false, fmt.Errorf("cannot verify ownership of legacy-named domain during name upgrade of %q: %w", inst.Name, err)
+	}
+	if !slices.Contains(disks, paths.Disk) {
+		logging.Warn("legacy-named domain does not use this instance's disk (likely another user's same-named instance); leaving it alone",
+			"instance", inst.Name, "domain", oldVM, "disk", paths.Disk)
+		return false, nil
+	}
+
+	// Positively shut off, not merely "not running": a paused/pmsuspended
+	// domain is an active qemu still holding the disk, and a transient
+	// domstate error must not green-light the teardown either.
+	if !virsh.DomainIsShutOff(oldVM) {
+		return false, fmt.Errorf("cannot upgrade resource names of %q while its VM (%s) is not shut off (state: %s)",
+			inst.Name, oldVM, virsh.DomainState(oldVM))
+	}
+	if virsh.DomainHasSnapshots(oldVM) {
+		return false, fmt.Errorf("cannot upgrade resource names of %q: domain %s has snapshots, which do not survive the rename; "+
+			"delete them first (`abox snapshot delete`) and start again", inst.Name, oldVM)
+	}
+	return true, nil
+}
+
+// probeLegacyNetwork reports whether the legacy-named network oldBridge exists
+// and whether it is this instance's (declares the recorded subnet). Fails
+// closed; see UpgradeResourceNames.
+func probeLegacyNetwork(inst *config.Instance, oldBridge string) (exists, owned bool, err error) {
+	exists, err = virsh.NetworkDefined(oldBridge)
+	if err != nil {
+		return false, false, fmt.Errorf("cannot verify legacy-named network exists during name upgrade of %q: %w", inst.Name, err)
+	}
+	if !exists {
+		return false, false, nil
+	}
+	owned, err = networkDeclaresSubnet(oldBridge, inst.Subnet)
+	if err != nil {
+		return false, false, fmt.Errorf("cannot verify ownership of legacy-named network during name upgrade of %q: %w", inst.Name, err)
+	}
+	return true, owned, nil
+}
+
 // networkDeclaresSubnet reports whether the named libvirt network declares the
 // given IPv4 CIDR. Both sides are canonicalized through net.ParseCIDR so
 // formatting differences don't defeat the match. The inspection error is
@@ -193,7 +214,7 @@ func (b *Backend) UpgradeResourceNames(ctx context.Context, inst *config.Instanc
 func networkDeclaresSubnet(network, subnet string) (bool, error) {
 	_, want, err := net.ParseCIDR(subnet)
 	if err != nil {
-		return false, nil
+		return false, nil //nolint:nilerr // unparseable recorded subnet reads as "not ours" (see above)
 	}
 	subnets, err := virsh.NetworkSubnets(network)
 	if err != nil {

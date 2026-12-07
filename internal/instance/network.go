@@ -22,7 +22,7 @@ import (
 // both back out and both re-pick the same next /24: the slower one's
 // re-allocation then sees the faster one's network as defined and skips past
 // it. A user-chosen subnet (inst.SubnetPinned, recorded at create for
-// --subnet/abox.yaml) is never re-allocated — external firewall rules or docs
+// --subnet/abox.yaml and by `config edit --subnet`) is never re-allocated — external firewall rules or docs
 // may be keyed on it — so the conflict surfaces as an error with guidance.
 // Shared by create, start, and import; the caller must hold config.AcquireLock
 // (Network().Create's documented contract).
@@ -34,14 +34,14 @@ func CreateNetworkWithRetry(ctx context.Context, w io.Writer, be backend.Backend
 			return nil
 		}
 		if errors.Is(err, backend.ErrSubnetConflict) && inst.SubnetPinned {
-			return fmt.Errorf("failed to create network: %w (the subnet was chosen explicitly at create; "+
-				"free it on the host or recreate the instance with a different --subnet)", err)
+			return fmt.Errorf("failed to create network: %w (the subnet was chosen explicitly; "+
+				"free it on the host, or pick another with `abox config edit --subnet`)", err)
 		}
 		if !errors.Is(err, backend.ErrSubnetConflict) || attempt == maxAttempts {
 			return fmt.Errorf("failed to create network: %w", err)
 		}
 		fmt.Fprintf(w, "  Subnet %s was claimed concurrently; re-allocating...\n", inst.Subnet)
-		time.Sleep(time.Duration(50+rand.IntN(200)) * time.Millisecond)
+		time.Sleep(time.Duration(50+rand.IntN(200)) * time.Millisecond) //nolint:gosec // G404: retry jitter, not security-sensitive
 
 		subnet, gateway, _, aerr := backend.ResolveNetwork(be, "")
 		if aerr != nil {

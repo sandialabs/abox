@@ -827,7 +827,7 @@ func assertSecureRuntimeDir(dir string) error {
 	// 0o022: reject group/other WRITABLE — only the owner may be able to create
 	// the helper socket there (read bits are fine for this directory).
 	return assertOwnedPrivateDir(info, 0o022,
-		fmt.Sprintf("secure runtime directory %s", dir),
+		"secure runtime directory "+dir,
 		"refusing to use it for the privilege helper socket")
 }
 
