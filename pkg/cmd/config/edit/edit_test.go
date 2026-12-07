@@ -250,6 +250,9 @@ func TestEditSubnet_SuccessMutatesConfigAndDeletesNetwork(t *testing.T) {
 	if inst.IPAddress != "10.77.0.10" {
 		t.Errorf("IPAddress = %q, want 10.77.0.10 (guest is always .10)", inst.IPAddress)
 	}
+	if !inst.SubnetPinned {
+		t.Error("SubnetPinned = false; an explicitly edited subnet must be pinned like create --subnet")
+	}
 	// Bridge and MAC are referenced by the domain XML and must not change.
 	if inst.Bridge != "abox-edity" || inst.MACAddress != "52:54:00:aa:bb:cc" {
 		t.Errorf("Bridge/MAC changed: %q / %q", inst.Bridge, inst.MACAddress)

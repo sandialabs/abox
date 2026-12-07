@@ -221,6 +221,8 @@ func (m *tuiModel) updateDiagramStateByID(checkID CheckID, result CheckResult) {
 		m.diagramState.Bridge = status
 	case CheckVMIP:
 		// VM IP is not displayed in diagram, but tracked for flow control
+	case CheckNames:
+		// Resource-naming scheme is not displayed in diagram
 	case CheckHostDisk:
 		m.diagramState.DiskSpace = status
 	case CheckDNSFilter:
