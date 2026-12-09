@@ -498,6 +498,7 @@ type Paths struct {
 	ProfileLog         string // logs/profile.log - domain capture (passive mode)
 	PrivilegeHelperLog string // logs/privilege-helper.log - privilege helper
 	KeyLog             string // logs/keys.log - TLS session keys (for abox tap)
+	ProvisionLog       string // logs/provision.log - provision script output
 }
 
 // DefaultInstance returns a new instance with default values.
@@ -616,6 +617,7 @@ func GetPathsWithStorage(name, storageDir string) (*Paths, error) {
 		ProfileLog:         filepath.Join(logsDir, "profile.log"),
 		PrivilegeHelperLog: filepath.Join(logsDir, "privilege-helper.log"),
 		KeyLog:             filepath.Join(logsDir, "keys.log"),
+		ProvisionLog:       filepath.Join(logsDir, "provision.log"),
 	}, nil
 }
 
