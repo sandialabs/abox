@@ -25,6 +25,46 @@ func TestHelperProcess(t *testing.T) {
 	time.Sleep(30 * time.Second)
 }
 
+// openServiceLog must create the logs directory, open the file 0600, and
+// append across reopens (daemon restarts must not truncate earlier output).
+func TestOpenServiceLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "logs", "monitor-service.log")
+
+	f, err := openServiceLog(path)
+	if err != nil {
+		t.Fatalf("openServiceLog: %v", err)
+	}
+	if _, err := f.WriteString("first\n"); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	f.Close()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("log file mode = %o, want 0600", perm)
+	}
+
+	f, err = openServiceLog(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if _, err := f.WriteString("second\n"); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	f.Close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if got, want := string(data), "first\nsecond\n"; got != want {
+		t.Errorf("log content = %q, want %q (append semantics)", got, want)
+	}
+}
+
 func writePID(t *testing.T, path string, pid int) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(strconv.Itoa(pid)), 0o600); err != nil {

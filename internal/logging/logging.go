@@ -245,6 +245,11 @@ func Debug(msg string, args ...any) {
 	slog.Debug(msg, args...)
 }
 
+// Info logs an info-level message.
+func Info(msg string, args ...any) {
+	slog.Info(msg, args...)
+}
+
 // Warn logs a warning-level message.
 func Warn(msg string, args ...any) {
 	slog.Warn(msg, args...)

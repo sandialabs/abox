@@ -32,6 +32,15 @@ func inGID(gid int) bool {
 	return slices.Contains(groups, gid)
 }
 
+// Hint returns a one-line, actionable description of a group-inaccessible
+// socket: which group owns it and the usermod command that grants access. The
+// single source of this wording for both the start-time warning and the monitor
+// daemon's service log.
+func (a SocketGroupAccess) Hint() string {
+	return fmt.Sprintf("socket is owned by group %q, which the current user is not a member of; fix: sudo usermod -aG %s \"$USER\", then start a new login session and restart the instance (the running daemon keeps its old groups)",
+		a.Group, a.Group)
+}
+
 // CheckSocketGroupAccess stats the socket at path and reports its owning group
 // and whether the caller is a member. Used to warn when the libvirt-created
 // virtio-serial monitor socket is owned by a qemu group the user is not in (the

@@ -35,6 +35,7 @@ type FilterPaths struct {
 // DaemonPaths contains the paths needed to start a daemon.
 type DaemonPaths struct {
 	Socket  string
+	Log     string
 	PIDFile string
 }
 
@@ -45,7 +46,7 @@ type daemonOptions struct {
 	args       []string
 	socketPath string
 	pidFile    string
-	logFile    *os.File // nil for daemons that manage their own logging
+	logFile    *os.File // receives the daemon's stdout/stderr (service log)
 }
 
 // startFilter starts a filter daemon as a background process.
@@ -72,16 +73,9 @@ func startFilter(w io.Writer, name string, filterType FilterType, paths FilterPa
 		return fmt.Errorf("invalid %s log level: %w", filterType, err)
 	}
 
-	// Ensure logs directory exists (parent of log file)
-	logDir := filepath.Dir(paths.Log)
-	if err := os.MkdirAll(logDir, 0o700); err != nil {
-		return fmt.Errorf("failed to create logs directory: %w", err)
-	}
-
-	// Create log file for filter output with restrictive permissions
-	logFile, err := os.OpenFile(paths.Log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logFile, err := openServiceLog(paths.Log)
 	if err != nil {
-		return fmt.Errorf("failed to create log file: %w", err)
+		return err
 	}
 
 	// Build command args, including --log-level if configured
@@ -103,6 +97,19 @@ func startFilter(w io.Writer, name string, filterType FilterType, paths FilterPa
 	return startDaemonProcess(opts)
 }
 
+// openServiceLog ensures the logs directory exists and opens the daemon's
+// service log for append with restrictive permissions.
+func openServiceLog(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("failed to create logs directory: %w", err)
+	}
+	logFile, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create log file: %w", err)
+	}
+	return logFile, nil
+}
+
 // startDaemon starts a generic daemon as a background process.
 // Used for daemons like monitor that don't need log level validation.
 func startDaemon(w io.Writer, name string, daemonType string, paths DaemonPaths) error {
@@ -118,6 +125,11 @@ func startDaemon(w io.Writer, name string, daemonType string, paths DaemonPaths)
 	// $TMPDIR purge left its PID file stale (macOS only; no-op elsewhere).
 	reclaimOrphanedFilterDaemon(w, name, daemonType)
 
+	logFile, err := openServiceLog(paths.Log)
+	if err != nil {
+		return err
+	}
+
 	args := []string{daemonType, "serve", name}
 
 	opts := daemonOptions{
@@ -126,7 +138,7 @@ func startDaemon(w io.Writer, name string, daemonType string, paths DaemonPaths)
 		args:       args,
 		socketPath: paths.Socket,
 		pidFile:    paths.PIDFile,
-		logFile:    nil, // daemon manages its own logging
+		logFile:    logFile,
 	}
 
 	return startDaemonProcess(opts)

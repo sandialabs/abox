@@ -4,12 +4,14 @@ package e2e
 
 import (
 	"fmt"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/internal/tetragon/policy"
 )
 
@@ -133,10 +135,18 @@ func TestMonitorWorkflow(t *testing.T) {
 			t.Errorf("monitor status failed: %s\nstderr: %s", result.Stdout, result.Stderr)
 		}
 
-		// Should show the monitor daemon is running
+		// The daemon must be running AND holding the virtio-serial connection —
+		// a "running" daemon that never connected captures zero events. (Note:
+		// a bare Contains(output, "running") check would also match "not
+		// running".) Poll: the daemon briefly reads as disconnected while its
+		// reconnect loop cycles.
 		output := result.Stdout + result.Stderr
-		if !strings.Contains(output, "running") && !strings.Contains(output, "active") {
-			t.Logf("Monitor status output: %s", output)
+		if !strings.Contains(output, "Monitor daemon: running") {
+			t.Errorf("monitor daemon not running; status output:\n%s", output)
+		}
+		if r, ok := waitForMonitorConnected(env, name, 15*time.Second); !ok {
+			t.Errorf("monitor daemon not connected to virtio-serial socket; status output:\n%s%s",
+				r.Stdout, r.Stderr)
 		}
 	})
 
@@ -195,7 +205,10 @@ func TestMonitorEventTypes(t *testing.T) {
 	var hasPython3 bool
 	var hasModprobeDummy bool
 
-	t.Run("setup", func(t *testing.T) {
+	// t.Fatal inside a subtest does not stop its siblings, so gate on each
+	// stage's t.Run result: without a working pipeline, every downstream
+	// verify-* subtest would fail with the same cryptic empty-log errors.
+	setupOK := t.Run("setup", func(t *testing.T) {
 		result := env.runWithTimeout(longTimeout, "up", "-d", dir)
 		if !result.Success() {
 			t.Fatalf("up failed: %s\nstderr: %s", result.Stdout, result.Stderr)
@@ -221,16 +234,34 @@ func TestMonitorEventTypes(t *testing.T) {
 			t.Fatal("Tetragon service did not become active")
 		}
 
-		ti.waitForSSHCondition(60*time.Second, 3*time.Second, func(r *runResult) bool {
+		result = ti.waitForSSHCondition(60*time.Second, 3*time.Second, func(r *runResult) bool {
 			return strings.TrimSpace(r.Stdout) == "active"
 		}, "systemctl", "is-active", "abox-monitor")
+		if strings.TrimSpace(result.Stdout) != "active" {
+			dumpMonitorDiagnostics(t, env, ti)
+			t.Fatal("abox-monitor guest agent did not become active")
+		}
+
+		// The host daemon must hold a live connection to the virtio-serial
+		// socket, or every event is silently lost (e.g. the libvirt-created
+		// socket is owned by a qemu group the invoking user is not in). Fail
+		// fast here with the daemon's own diagnosis instead of letting every
+		// verify-* subtest fail with cryptic empty logs.
+		if r, ok := waitForMonitorConnected(env, name, 30*time.Second); !ok {
+			dumpMonitorDiagnostics(t, env, ti)
+			t.Fatalf("monitor daemon never connected to the virtio-serial socket; status:\n%s%s",
+				r.Stdout, r.Stderr)
+		}
 
 		// Probe for optional tools
 		hasPython3 = ti.ssh("python3", "--version").Success()
 		hasModprobeDummy = ti.ssh("sudo", "modprobe", "--dry-run", "dummy").Success()
 	})
+	if !setupOK {
+		t.Fatal("setup failed; skipping event triggering and verification (see diagnostics above)")
+	}
 
-	t.Run("trigger-events", func(t *testing.T) {
+	triggerOK := t.Run("trigger-events", func(t *testing.T) {
 		ti := &testInstance{env: env, name: name, t: t}
 
 		// File events
@@ -277,16 +308,36 @@ func TestMonitorEventTypes(t *testing.T) {
 		// Final sentinel — poll for it to confirm the entire pipeline has flushed
 		ti.triggerSSH(t, "sentinel-done", "touch", "/tmp/abox-sentinel-done")
 
-		deadline := time.Now().Add(15 * time.Second)
+		// Generous deadline: this now gates the whole test (triggerOK below), so
+		// a slow runner flushing the queued trigger events must not read as a
+		// dead pipeline.
+		deadline := time.Now().Add(60 * time.Second)
+		sentinelSeen := false
 		for time.Now().Before(deadline) {
 			if lines := monitorQuery(env, name,
 				`select(.type == "file" and .path == "/tmp/abox-sentinel-done")`); len(lines) > 0 {
 				t.Log("Pipeline sync: sentinel-done seen in monitor log")
+				sentinelSeen = true
 				break
 			}
 			time.Sleep(1 * time.Second)
 		}
+
+		// The sentinel is a touch (a default, always-on file kprobe). If it never
+		// reaches the host monitor log, the entire VM->host event pipeline is dead
+		// (e.g. the daemon can't connect to the virtio-serial socket because the
+		// invoking user isn't in the socket's group). Fail loudly here rather than
+		// letting every downstream verify-* subtest fail with cryptic empty logs.
+		if !sentinelSeen {
+			dumpMonitorDiagnostics(t, env, ti)
+			t.Fatal("monitor pipeline produced no events: sentinel-done never reached the host " +
+				"monitor log within 60s. Check 'abox monitor status' and the service log " +
+				"('abox monitor logs <name> --service') for the connect error.")
+		}
 	})
+	if !triggerOK {
+		t.Fatal("trigger-events failed; skipping event verification (see diagnostics above)")
+	}
 
 	// Capture loaded policy state for use by verify subtests.
 	var policyOutput string
@@ -577,17 +628,50 @@ func skipIfKprobeNotFiring(t *testing.T, env *testEnv, name, policyOutput, kprob
 	}
 }
 
-// dumpMonitorDiagnostics logs monitor event log, service log, and tetragon journal.
+// waitForMonitorConnected polls `abox monitor status` until it reports a live
+// virtio-serial connection, returning the last status result and whether the
+// connection was seen. Polling matters: the daemon's reconnect loop can read as
+// briefly disconnected even on a healthy pipeline.
+func waitForMonitorConnected(env *testEnv, name string, timeout time.Duration) (*runResult, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		r := env.run("monitor", "status", name)
+		if strings.Contains(r.Stdout, "Virtio connection: connected") {
+			return r, true
+		}
+		if time.Now().After(deadline) {
+			return r, false
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// dumpMonitorDiagnostics logs the monitor status, event/service logs, socket
+// ownership, and the guest abox-monitor/tetragon journals.
 func dumpMonitorDiagnostics(t *testing.T, env *testEnv, ti *testInstance) {
 	t.Helper()
+	t.Log("=== Monitor status ===")
+	r := env.run("monitor", "status", ti.name)
+	t.Log(r.Stdout + r.Stderr)
 	t.Log("=== Monitor event log (last 50) ===")
-	r := env.run("monitor", "logs", ti.name, "--lines", "50")
+	r = env.run("monitor", "logs", ti.name, "--lines", "50")
 	t.Log(r.Stdout)
 	t.Log("=== Monitor service log ===")
 	r = env.run("monitor", "logs", ti.name, "--service", "--lines", "30")
 	t.Log(r.Stdout)
+	if _, paths, err := config.Load(ti.name); err == nil {
+		// ls -l shows owner/group (the common EACCES cause); its error output
+		// ("No such file or directory") is itself diagnostic, so log either way.
+		out, _ := exec.Command("ls", "-l", paths.MonitorSocket).CombinedOutput()
+		t.Logf("=== Monitor virtio socket ===\n%s", out)
+	} else {
+		t.Logf("=== Monitor virtio socket ===\nconfig load failed: %v", err)
+	}
+	t.Log("=== Guest abox-monitor journal ===")
+	r2 := ti.ssh("sudo", "journalctl", "-u", "abox-monitor", "--no-pager", "-n", "30")
+	t.Log(r2.Stdout)
 	t.Log("=== Tetragon journal ===")
-	r2 := ti.ssh("journalctl", "-u", "tetragon", "--no-pager", "-n", "30")
+	r2 = ti.ssh("journalctl", "-u", "tetragon", "--no-pager", "-n", "30")
 	t.Log(r2.Stdout)
 	t.Log("=== Tetragon tracing policies ===")
 	r2 = ti.ssh("sudo", "ls", "-la", "/etc/tetragon/tetragon.tp.d/")
