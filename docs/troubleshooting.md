@@ -181,6 +181,42 @@ This checks: host configuration, VM state, network, DNS/HTTP filter services, SS
    ```
    The HTTP proxy uses the same allowlist as DNS filtering.
 
+5. **Check the guest clock:** TLS through the proxy fails with certificate
+   "not yet valid" errors when the guest clock is more than 24 hours behind
+   (e.g., after the host slept). See
+   [Guest Clock Wrong After Host Sleep](#guest-clock-wrong-after-host-sleep).
+
+### Guest Clock Wrong After Host Sleep
+
+**Symptoms:**
+- `apt-get update` fails with "Release file ... is not valid yet"
+- HTTPS through the proxy fails with certificate "not yet valid" errors
+- Short-lived tokens (OAuth/JWT) are rejected inside the VM
+- File, commit, and log timestamps are in the past; `date -u` in the guest
+  lags the host
+
+**Cause:** Host sleep pauses the VM (notably on macOS, where
+Virtualization.framework suspends it), stalling the guest's system clock.
+Linux only reads the hardware RTC at boot, and the guest has no NTP path by
+design, so the clock never catches up on its own.
+
+**Fix:** abox installs an `abox-timesync` systemd timer in every guest via
+cloud-init that resteps the system clock from the RTC (which keeps following
+host time) within ~30 seconds whenever they diverge by more than 2 seconds.
+Check it inside the guest:
+
+```bash
+abox ssh dev -- systemctl status abox-timesync.timer
+abox ssh dev -- sudo journalctl -u abox-timesync
+```
+
+Instances started with an older abox version pick up the timer on their next
+restart (cloud-init is regenerated on every start):
+
+```bash
+abox restart dev
+```
+
 ### VM Is Not Reachable
 
 The guest's IP is static (baked into cloud-init at create; `abox status dev` shows

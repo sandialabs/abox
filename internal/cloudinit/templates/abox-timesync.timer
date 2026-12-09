@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodic abox guest clock resync from RTC
+
+[Timer]
+# Monotonic scheduling: immune to the wall-clock corruption being fixed, and
+# fires within one interval of guest run-time after a VM resume. AccuracySec
+# overrides systemd's default 60s coalescing slack.
+OnBootSec=10s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

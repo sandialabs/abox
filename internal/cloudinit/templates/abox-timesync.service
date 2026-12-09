@@ -1,0 +1,24 @@
+[Unit]
+Description=abox guest clock resync from RTC
+ConditionPathExists=/sys/class/rtc/rtc0/since_epoch
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/abox-timesync
+# cloud-init starts this synchronously on the boot path; never hang boot
+TimeoutStartSec=15s
+StandardOutput=journal
+StandardError=journal
+
+# Security hardening. Runs as root but confined to CAP_SYS_TIME; do not add
+# ProtectClock=yes -- it seccomp-blocks settimeofday and drops CAP_SYS_TIME,
+# which would silently defeat this unit.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=CAP_SYS_TIME
+MemoryMax=32M
+TasksMax=8
+LimitNOFILE=64

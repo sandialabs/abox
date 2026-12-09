@@ -383,6 +383,104 @@ func TestGenerateUserDataWithHTTP(t *testing.T) {
 	}
 }
 
+func TestGenerateUserDataWithTimesync(t *testing.T) {
+	cfg := &Config{
+		Hostname:     "test-vm",
+		Username:     "ubuntu",
+		SSHPublicKey: testSSHPubKey,
+		Contributors: []Contributor{
+			&TimesyncContributor{},
+		},
+	}
+
+	data, err := GenerateUserData(cfg)
+	if err != nil {
+		t.Fatalf("GenerateUserData failed: %v", err)
+	}
+
+	content := string(data)
+
+	// Check all three guest files are written
+	if !strings.Contains(content, "path: /usr/local/bin/abox-timesync") {
+		t.Errorf("user-data missing timesync script path, got:\n%s", content)
+	}
+	if !strings.Contains(content, "path: /etc/systemd/system/abox-timesync.service") {
+		t.Errorf("user-data missing timesync service path, got:\n%s", content)
+	}
+	if !strings.Contains(content, "path: /etc/systemd/system/abox-timesync.timer") {
+		t.Errorf("user-data missing timesync timer path, got:\n%s", content)
+	}
+
+	// Check the script body made it into the user-data (reads sysfs, not
+	// hwclock — hwclock is absent from Ubuntu cloud images)
+	if !strings.Contains(content, "/sys/class/rtc/rtc0/since_epoch") {
+		t.Errorf("user-data missing RTC sysfs path in script, got:\n%s", content)
+	}
+
+	// Check timer uses monotonic scheduling with tightened accuracy
+	if !strings.Contains(content, "OnUnitActiveSec=30s") {
+		t.Errorf("user-data missing timer interval, got:\n%s", content)
+	}
+	if !strings.Contains(content, "AccuracySec=5s") {
+		t.Errorf("user-data missing timer accuracy, got:\n%s", content)
+	}
+
+	// Check hardening keeps CAP_SYS_TIME but never ProtectClock, which would
+	// seccomp-block settimeofday and silently defeat the unit
+	if !strings.Contains(content, "CapabilityBoundingSet=CAP_SYS_TIME") {
+		t.Errorf("user-data missing CAP_SYS_TIME bounding set, got:\n%s", content)
+	}
+	// (the unit file's comment mentions ProtectClock, so only flag directives)
+	for line := range strings.SplitSeq(content, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "ProtectClock") {
+			t.Errorf("user-data must not set ProtectClock (blocks clock setting), got line: %s", line)
+		}
+	}
+
+	// Check runcmd enables the timer and runs one synchronous sync
+	if !strings.Contains(content, "systemctl enable --now abox-timesync.timer") {
+		t.Errorf("user-data missing timer enable runcmd, got:\n%s", content)
+	}
+	if !strings.Contains(content, "systemctl start abox-timesync.service") {
+		t.Errorf("user-data missing oneshot start runcmd, got:\n%s", content)
+	}
+}
+
+func TestGenerateUserDataTimesyncWithOtherContributors(t *testing.T) {
+	cfg := &Config{
+		Hostname:     "test-vm",
+		Username:     "ubuntu",
+		SSHPublicKey: testSSHPubKey,
+		Contributors: []Contributor{
+			&DNSContributor{Gateway: "10.10.10.1"},
+			&TimesyncContributor{},
+			&ProxyContributor{Gateway: "10.10.10.1", HTTPPort: 8080},
+		},
+	}
+
+	data, err := GenerateUserData(cfg)
+	if err != nil {
+		t.Fatalf("GenerateUserData failed: %v", err)
+	}
+
+	content := string(data)
+
+	// All contributors coexist: DNS bootcmd, timesync + proxy write_files/runcmd
+	if !strings.Contains(content, "bootcmd:") {
+		t.Errorf("user-data missing bootcmd section, got:\n%s", content)
+	}
+	if !strings.Contains(content, "path: /etc/systemd/system/abox-timesync.timer") {
+		t.Errorf("user-data missing timesync timer with other contributors, got:\n%s", content)
+	}
+	if !strings.Contains(content, "/etc/profile.d/abox-proxy.sh") {
+		t.Errorf("user-data missing proxy profile with timesync present, got:\n%s", content)
+	}
+
+	if !strings.Contains(content, "systemctl start abox-timesync.service") {
+		t.Errorf("user-data missing timesync start runcmd, got:\n%s", content)
+	}
+}
+
 func TestGenerateUserDataPortValidation(t *testing.T) {
 	tests := []struct {
 		name     string
