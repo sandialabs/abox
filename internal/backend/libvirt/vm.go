@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
@@ -54,6 +55,23 @@ func (m *VMManager) Stop(ctx context.Context, name string) error {
 // ForceStop forcefully stops a running VM.
 func (m *VMManager) ForceStop(ctx context.Context, name string) error {
 	return virsh.ForceStopDomain(domainName(name))
+}
+
+// Resume resumes a paused VM.
+func (m *VMManager) Resume(ctx context.Context, name string) error {
+	return virsh.ResumeDomain(domainName(name))
+}
+
+// PauseReason returns why the VM is paused (e.g. "I/O error" when the host
+// disk fills up), or "" when the VM is not paused or the reason is unknown.
+// Implements backend.PauseReasoner.
+func (m *VMManager) PauseReason(name string) string {
+	state := virsh.DomainStateReason(domainName(name))
+	reason, ok := strings.CutPrefix(state, "paused (")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSuffix(reason, ")")
 }
 
 // Remove removes a VM definition and its storage.
@@ -124,7 +142,9 @@ func (m *VMManager) State(name string) backend.VMState {
 		return backend.VMStatePaused
 	case "crashed":
 		return backend.VMStateCrashed
-	case "shutdown":
+	case "in shutdown", "shutdown":
+		// virsh prints "in shutdown" for VIR_DOMAIN_SHUTDOWN; "shutdown" kept
+		// as a defensive alias.
 		return backend.VMStateShutdown
 	default:
 		return backend.VMStateUnknown

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sandialabs/abox/internal/allowlist"
+	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/boxfile"
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/internal/dnsfilter"
@@ -372,7 +373,9 @@ func doExistingInstance(ctx context.Context, opts *Options, box *boxfile.Boxfile
 		return fmt.Errorf("failed to get backend: %w", err)
 	}
 
-	if be.VM().IsRunning(box.Name) {
+	// A paused VM falls through to start, which resumes it (checked via
+	// EffectiveState because on vfkit IsRunning stays true while paused).
+	if backend.EffectiveState(be.VM(), box.Name) == backend.VMStateRunning {
 		fmt.Fprintf(w, "Instance %q is already running\n", box.Name)
 		notify.PhaseDone(0, nil)
 		return nil

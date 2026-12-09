@@ -268,10 +268,14 @@ func printVMSection(w io.Writer, be backend.Backend, inst *config.Instance, name
 	fmt.Fprintf(w, "  State:    %s\n", state)
 	fmt.Fprintf(w, "  CPUs:     %d\n", inst.CPUs)
 	fmt.Fprintf(w, "  Memory:   %d MB\n", inst.Memory)
-	if state == "running" {
+	if state == backend.VMStateRunning {
 		if ip, err := be.VM().GetIP(name); err == nil {
 			fmt.Fprintf(w, "  IP:       %s\n", ip)
 		}
+	}
+	if state == backend.VMStatePaused {
+		fmt.Fprintf(w, "  Note:     VM is %s; run `abox start %s` to resume\n",
+			instance.PauseDetail(be.VM(), name), name)
 	}
 }
 

@@ -160,7 +160,9 @@ func colorizeState(f *factory.Factory, state string) string {
 		return f.ColorScheme.Green(state)
 	case backend.VMStateStopped, backend.VMStateShutdown, backend.VMStateCrashed:
 		return f.ColorScheme.Red(state)
-	case backend.VMStatePaused, backend.VMStateUnknown:
+	case backend.VMStatePaused:
+		return f.ColorScheme.Yellow(state)
+	case backend.VMStateUnknown:
 		return state
 	default:
 		return state

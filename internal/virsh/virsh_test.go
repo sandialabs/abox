@@ -121,6 +121,67 @@ func TestDomainState(t *testing.T) {
 	}
 }
 
+func TestDomainStateReason(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+		err    error
+		want   string
+	}{
+		{"paused with reason", "paused (I/O error)\n", nil, "paused (I/O error)"},
+		{"running with reason", "running (booted)\n", nil, "running (booted)"},
+		{"error", "", fmt.Errorf("err"), ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cleanup := setupMock(func(name string, args ...string) (string, error) {
+				if tt.err == nil && !slices.Contains(args, "--reason") {
+					t.Errorf("expected --reason flag, got args %v", args)
+				}
+				return tt.output, tt.err
+			})
+			defer cleanup()
+
+			got := DomainStateReason("test")
+			if got != tt.want {
+				t.Errorf("DomainStateReason() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestResumeDomain(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		var gotArgs []string
+		cleanup := setupMock(func(name string, args ...string) (string, error) {
+			gotArgs = args
+			return "", nil
+		})
+		defer cleanup()
+
+		if err := ResumeDomain("abox-test"); err != nil {
+			t.Fatalf("ResumeDomain() error = %v", err)
+		}
+		want := []string{"-c", "qemu:///system", "resume", "abox-test"}
+		if !slices.Equal(gotArgs, want) {
+			t.Errorf("args = %v, want %v", gotArgs, want)
+		}
+	})
+
+	t.Run("error is wrapped", func(t *testing.T) {
+		cleanup := setupMock(func(name string, args ...string) (string, error) {
+			return "", fmt.Errorf("domain is not paused")
+		})
+		defer cleanup()
+
+		err := ResumeDomain("abox-test")
+		if err == nil || !strings.Contains(err.Error(), "failed to resume domain") {
+			t.Errorf("expected wrapped resume error, got %v", err)
+		}
+	})
+}
+
 func TestGetDomainUUID(t *testing.T) {
 	t.Run("valid UUID", func(t *testing.T) {
 		cleanup := setupMock(func(name string, args ...string) (string, error) {

@@ -3,9 +3,11 @@ package instance
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
+	"github.com/sandialabs/abox/internal/errhint"
 )
 
 // LoadRequired checks that an instance exists and loads its configuration.
@@ -32,11 +34,54 @@ func LoadRunning(name string, vm backend.VMManager) (*config.Instance, *config.P
 		return nil, nil, err
 	}
 
-	if !vm.IsRunning(name) {
+	// Check paused explicitly: on libvirt a paused VM is not "running" (which
+	// would misreport as stopped), while on vfkit the PID-liveness IsRunning
+	// stays true (which would let callers like ssh proceed and hang).
+	switch state := backend.EffectiveState(vm, name); {
+	case state == backend.VMStatePaused:
+		return nil, nil, &errhint.ErrHint{
+			Err:  fmt.Errorf("instance %q is %s", name, PauseDetail(vm, name)),
+			Hint: fmt.Sprintf("Run `abox start %s` to resume it.", name),
+		}
+	case state != backend.VMStateRunning:
 		return nil, nil, fmt.Errorf("instance %q is not running", name)
 	}
 
 	return inst, paths, nil
+}
+
+// EnsureStopped errors (with a stop hint) while the instance's VM is still
+// active (running, paused, or mid-shutdown). Commands that archive, move, or
+// snapshot the disk call this before touching storage.
+func EnsureStopped(vm backend.VMManager, name string) error {
+	var detail string
+	switch state := backend.EffectiveState(vm, name); state { //nolint:exhaustive // non-active states fall through to the default
+	case backend.VMStatePaused:
+		detail = PauseDetail(vm, name)
+	case backend.VMStateShutdown:
+		detail = "still shutting down"
+	case backend.VMStateRunning:
+		detail = "running"
+	default:
+		return nil
+	}
+	return &errhint.ErrHint{
+		Err:  fmt.Errorf("instance %q is %s", name, detail),
+		Hint: "Stop it first: abox stop " + name,
+	}
+}
+
+// PauseDetail describes why a VM is paused, e.g. "paused (I/O error — the
+// host disk may be full)" or just "paused" when the backend can't say.
+func PauseDetail(vm backend.VMManager, name string) string {
+	reason := backend.PauseReason(vm, name)
+	if reason == "" {
+		return "paused"
+	}
+	if strings.Contains(reason, "I/O error") {
+		reason += " — the host disk may be full"
+	}
+	return fmt.Sprintf("paused (%s)", reason)
 }
 
 // GetIP returns the IP address for an instance, with fallback to the configured address.

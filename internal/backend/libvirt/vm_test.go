@@ -184,6 +184,7 @@ func TestVMLifecycleArgVectors(t *testing.T) {
 		{"start", func() error { return m.Start(ctx, "dev") }, "start", []string{domainDev}},
 		{"stop", func() error { return m.Stop(ctx, "dev") }, "shutdown", []string{domainDev}},
 		{"forcestop", func() error { return m.ForceStop(ctx, "dev") }, "destroy", []string{domainDev}},
+		{"resume", func() error { return m.Resume(ctx, "dev") }, "resume", []string{domainDev}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -263,6 +264,7 @@ func TestVMIsRunningAndState(t *testing.T) {
 		{"shut off", false, backend.VMStateStopped},
 		{"paused", false, backend.VMStatePaused},
 		{"crashed", false, backend.VMStateCrashed},
+		{"in shutdown", false, backend.VMStateShutdown},
 		{"gibberish", false, backend.VMStateUnknown},
 	}
 	for _, tt := range tests {
@@ -276,6 +278,37 @@ func TestVMIsRunningAndState(t *testing.T) {
 			}
 			if got := m.State("dev"); got != tt.wantState {
 				t.Errorf("State(%q) = %v, want %v", tt.state, got, tt.wantState)
+			}
+		})
+	}
+}
+
+// The libvirt backend is the one backend that can report why a VM is paused.
+var _ backend.PauseReasoner = (*VMManager)(nil)
+
+func TestVMPauseReason(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+		err    error
+		want   string
+	}{
+		{"io error", "paused (I/O error)\n", nil, "I/O error"},
+		{"user pause", "paused (user)\n", nil, "user"},
+		{"not paused", "running (booted)\n", nil, ""},
+		{"virsh error", "", fmt.Errorf("no such domain"), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			installMock(t, func(name string, args ...string) (string, error) {
+				if tt.err == nil && !slices.Contains(args, "--reason") {
+					t.Errorf("expected --reason flag, got args %v", args)
+				}
+				return tt.output, tt.err
+			}, nil)
+			m := &VMManager{}
+			if got := m.PauseReason("dev"); got != tt.want {
+				t.Errorf("PauseReason = %q, want %q", got, tt.want)
 			}
 		})
 	}

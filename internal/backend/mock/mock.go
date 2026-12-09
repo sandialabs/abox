@@ -179,6 +179,7 @@ type VMManager struct {
 	StartFunc     func(ctx context.Context, name string) error
 	StopFunc      func(ctx context.Context, name string) error
 	ForceStopFunc func(ctx context.Context, name string) error
+	ResumeFunc    func(ctx context.Context, name string) error
 	RemoveFunc    func(ctx context.Context, name string) error
 	ExistsFunc    func(name string) bool
 	IsRunningFunc func(name string) bool
@@ -212,6 +213,13 @@ func (m *VMManager) Stop(ctx context.Context, name string) error {
 func (m *VMManager) ForceStop(ctx context.Context, name string) error {
 	if m.ForceStopFunc != nil {
 		return m.ForceStopFunc(ctx, name)
+	}
+	return nil
+}
+
+func (m *VMManager) Resume(ctx context.Context, name string) error {
+	if m.ResumeFunc != nil {
+		return m.ResumeFunc(ctx, name)
 	}
 	return nil
 }

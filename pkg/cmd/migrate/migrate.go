@@ -26,6 +26,7 @@ import (
 
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
+	"github.com/sandialabs/abox/internal/instance"
 	"github.com/sandialabs/abox/internal/logging"
 	"github.com/sandialabs/abox/internal/privilege"
 	"github.com/sandialabs/abox/internal/qemuimg"
@@ -305,19 +306,14 @@ func incompleteMigration(name string, err error) error {
 }
 
 // ensureStopped errors unless the instance's VM is stopped (we are moving the
-// files it boots from).
+// files it boots from). Paused counts as active: the VM process still has the
+// disk open.
 func ensureStopped(f *factory.Factory, name string) error {
 	be, err := f.BackendFor(name)
 	if err != nil {
 		return fmt.Errorf("failed to get backend: %w", err)
 	}
-	if be.VM().IsRunning(name) {
-		return &cmdutil.ErrHint{
-			Err:  fmt.Errorf("instance %q is running", name),
-			Hint: "stop it first: abox stop " + name,
-		}
-	}
-	return nil
+	return instance.EnsureStopped(be.VM(), name)
 }
 
 // relocateBase copies the (shared) base image into the new storage location and

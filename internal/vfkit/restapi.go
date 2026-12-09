@@ -93,6 +93,11 @@ func RequestHardStop(restfulURI string) error {
 	return postVMState(restfulURI, "HardStop", "hard stop")
 }
 
+// RequestResume asks vfkit to resume a paused VM via its REST API.
+func RequestResume(restfulURI string) error {
+	return postVMState(restfulURI, "Resume", "resume")
+}
+
 // postVMState sends a state change request to the vfkit REST API.
 func postVMState(restfulURI, state, description string) error {
 	url := restBaseURL(restfulURI) + "/vm/state"

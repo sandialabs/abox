@@ -349,3 +349,176 @@ func TestStartVMAndApplyFilter_SuccessKeepsVMRunning(t *testing.T) {
 		t.Error("VM was force-stopped on the success path")
 	}
 }
+
+// swapResumeRecheckDelay zeroes the post-resume recheck wait for tests.
+func swapResumeRecheckDelay(t *testing.T) {
+	t.Helper()
+	prev := resumeRecheckDelay
+	resumeRecheckDelay = 0
+	t.Cleanup(func() { resumeRecheckDelay = prev })
+}
+
+func TestResumePausedVM_Success(t *testing.T) {
+	swapResumeRecheckDelay(t)
+
+	resumeCalls := 0
+	vm := &mock.VMManager{
+		ResumeFunc: func(ctx context.Context, name string) error {
+			resumeCalls++
+			return nil
+		},
+		StateFunc: func(name string) backend.VMState {
+			if resumeCalls > 0 {
+				return backend.VMStateRunning
+			}
+			return backend.VMStatePaused
+		},
+	}
+	be := &mock.Backend{VMFunc: func() backend.VMManager { return vm }}
+
+	var buf bytes.Buffer
+	if err := resumePausedVM(context.Background(), &buf, be, "fcvm"); err != nil {
+		t.Fatalf("resumePausedVM: %v", err)
+	}
+	if resumeCalls != 1 {
+		t.Errorf("Resume called %d times, want 1", resumeCalls)
+	}
+	if !strings.Contains(buf.String(), "resuming") {
+		t.Errorf("output missing resume notice: %q", buf.String())
+	}
+}
+
+// stubReconcile replaces reconcileUserResourcesFn with a recorder.
+func stubReconcile(t *testing.T, calls *[]bool) {
+	t.Helper()
+	orig := reconcileUserResourcesFn
+	t.Cleanup(func() { reconcileUserResourcesFn = orig })
+	reconcileUserResourcesFn = func(_ io.Writer, _ *config.Instance, _ *config.Paths, freshBoot bool) {
+		*calls = append(*calls, freshBoot)
+	}
+}
+
+// TestStartPausedVM_ReconcilesUserResources: mounts and forwards are the most
+// likely things to have died while the guest was paused, so resuming must
+// reconcile them, as on an already-running VM (not a fresh boot).
+func TestStartPausedVM_ReconcilesUserResources(t *testing.T) {
+	swapResumeRecheckDelay(t)
+	stubDaemonStarts(t, func(io.Writer, string, backend.Backend, bool) error { return nil })
+	var reconciled []bool
+	stubReconcile(t, &reconciled)
+
+	resumed := false
+	vm := &mock.VMManager{
+		ResumeFunc: func(context.Context, string) error { resumed = true; return nil },
+		StateFunc: func(string) backend.VMState {
+			if resumed {
+				return backend.VMStateRunning
+			}
+			return backend.VMStatePaused
+		},
+	}
+	be := &mock.Backend{VMFunc: func() backend.VMManager { return vm }}
+
+	var buf bytes.Buffer
+	if err := startPausedVM(context.Background(), &buf, be, "fcvm", testInstance(), &config.Paths{}, true); err != nil {
+		t.Fatalf("startPausedVM: %v", err)
+	}
+	if len(reconciled) != 1 || reconciled[0] {
+		t.Errorf("reconcile calls (freshBoot) = %v, want [false]", reconciled)
+	}
+}
+
+// TestStartPausedVM_ResumeFailureSkipsReconcile: nothing is reconciled against
+// a guest that is still paused.
+func TestStartPausedVM_ResumeFailureSkipsReconcile(t *testing.T) {
+	swapResumeRecheckDelay(t)
+	stubDaemonStarts(t, func(io.Writer, string, backend.Backend, bool) error { return nil })
+	var reconciled []bool
+	stubReconcile(t, &reconciled)
+
+	vm := &mock.VMManager{
+		ResumeFunc: func(context.Context, string) error { return errors.New("resume refused") },
+		StateFunc:  func(string) backend.VMState { return backend.VMStatePaused },
+	}
+	be := &mock.Backend{VMFunc: func() backend.VMManager { return vm }}
+
+	var buf bytes.Buffer
+	if err := startPausedVM(context.Background(), &buf, be, "fcvm", testInstance(), &config.Paths{}, true); err == nil {
+		t.Fatal("startPausedVM succeeded despite resume failure")
+	}
+	if len(reconciled) != 0 {
+		t.Errorf("reconcile ran after a failed resume: %v", reconciled)
+	}
+}
+
+func TestResumePausedVM_ResumeErrorGetsHint(t *testing.T) {
+	swapResumeRecheckDelay(t)
+
+	resumeErr := errors.New("cannot allocate memory")
+	vm := &mock.VMManager{
+		ResumeFunc: func(ctx context.Context, name string) error { return resumeErr },
+	}
+	be := &mock.Backend{VMFunc: func() backend.VMManager { return vm }}
+
+	var buf bytes.Buffer
+	err := resumePausedVM(context.Background(), &buf, be, "fcvm")
+	if !errors.Is(err, resumeErr) {
+		t.Fatalf("expected error wrapping the resume failure, got %v", err)
+	}
+	hint, ok := errors.AsType[*cmdutil.ErrHint](err)
+	if !ok {
+		t.Fatalf("expected an ErrHint, got %T: %v", err, err)
+	}
+	if !strings.Contains(hint.Hint, "disk space") {
+		t.Errorf("hint should mention disk space: %q", hint.Hint)
+	}
+}
+
+func TestResumePausedVM_DiedAfterResumeErrors(t *testing.T) {
+	swapResumeRecheckDelay(t)
+
+	// Resume is accepted but the VM exits right after (pending I/O error
+	// proved fatal). Success must not be reported.
+	resumed := false
+	vm := &mock.VMManager{
+		ResumeFunc: func(ctx context.Context, name string) error {
+			resumed = true
+			return nil
+		},
+		StateFunc: func(name string) backend.VMState {
+			if resumed {
+				return backend.VMStateCrashed
+			}
+			return backend.VMStatePaused
+		},
+	}
+	be := &mock.Backend{VMFunc: func() backend.VMManager { return vm }}
+
+	var buf bytes.Buffer
+	err := resumePausedVM(context.Background(), &buf, be, "fcvm")
+	if _, ok := errors.AsType[*cmdutil.ErrHint](err); !ok {
+		t.Fatalf("expected an ErrHint when the VM dies after resume, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "exited immediately") {
+		t.Errorf("error should report the post-resume exit: %v", err)
+	}
+}
+
+func TestResumePausedVM_ImmediateRepauseGetsHint(t *testing.T) {
+	swapResumeRecheckDelay(t)
+
+	// Resume "succeeds" but the VM pauses right back (disk still full).
+	vm := &mock.VMManager{
+		StateFunc: func(name string) backend.VMState { return backend.VMStatePaused },
+	}
+	be := &mock.Backend{VMFunc: func() backend.VMManager { return vm }}
+
+	var buf bytes.Buffer
+	err := resumePausedVM(context.Background(), &buf, be, "fcvm")
+	if _, ok := errors.AsType[*cmdutil.ErrHint](err); !ok {
+		t.Fatalf("expected an ErrHint on immediate re-pause, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "paused again") {
+		t.Errorf("error should report the re-pause: %v", err)
+	}
+}

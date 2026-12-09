@@ -1,8 +1,11 @@
 package stop
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -76,7 +79,9 @@ func TestNewCmdStop_MultipleNames(t *testing.T) {
 // stopRecord captures what runStop's not-running path did.
 type stopRecord struct {
 	egressRemoved bool
+	forceStopped  bool
 	stopped       []string // daemons stopped: "monitor", "http", "dns"
+	out           *bytes.Buffer
 }
 
 // setupStoppedInstance saves an instance backed by a registered mock backend
@@ -93,6 +98,10 @@ func setupStoppedInstance(t *testing.T, state backend.VMState, rec *stopRecord) 
 			return &mock.VMManager{
 				IsRunningFunc: func(string) bool { return false },
 				StateFunc:     func(string) backend.VMState { return state },
+				ForceStopFunc: func(context.Context, string) error {
+					rec.forceStopped = true
+					return nil
+				},
 			}
 		},
 		EgressControllerFunc: func() backend.EgressController {
@@ -132,7 +141,7 @@ func setupStoppedInstance(t *testing.T, state backend.VMState, rec *stopRecord) 
 	}
 
 	f := factory.New()
-	f.IO, _, _, _ = iostreams.Test()
+	f.IO, _, rec.out, _ = iostreams.Test()
 	f.ColorScheme = cmdutil.NewColorScheme(false)
 	return &Options{Factory: f}
 }
@@ -164,10 +173,35 @@ func TestRunStop_ReapsLeftoverDaemonsWhenShutOff(t *testing.T) {
 	}
 }
 
-// TestRunStop_LeavesNonStoppedVMAlone: a paused (or unreadable) VM may resume,
-// so its daemons must not be stopped even if IsRunning is false.
+// TestRunStop_CrashedCleansUp: a crashed VM's process is positively gone, so
+// stop must clear the backend leftovers (ForceStop) and do the full teardown,
+// egress rules included, instead of exiting early with "not running".
+func TestRunStop_CrashedCleansUp(t *testing.T) {
+	var rec stopRecord
+	opts := setupStoppedInstance(t, backend.VMStateCrashed, &rec)
+
+	if err := runStop(context.Background(), opts, "stoppy"); err != nil {
+		t.Fatalf("runStop: %v", err)
+	}
+	if !rec.forceStopped {
+		t.Error("ForceStop not called to clear crashed-VM leftovers")
+	}
+	if !rec.egressRemoved {
+		t.Error("egress rules not removed for a crashed VM")
+	}
+	if got := strings.Join(rec.stopped, ","); got != "http,dns" {
+		t.Errorf("stopped daemons = %q, want http,dns", got)
+	}
+	if out := rec.out.String(); !strings.Contains(out, "cleaned up") {
+		t.Errorf("output missing cleanup notice: %q", out)
+	}
+}
+
+// TestRunStop_LeavesNonStoppedVMAlone: an unreadable VM may still be running,
+// so its daemons must not be stopped even if IsRunning is false. (A paused VM
+// is Active and goes through the resume-then-shutdown path instead.)
 func TestRunStop_LeavesNonStoppedVMAlone(t *testing.T) {
-	for _, state := range []backend.VMState{backend.VMStatePaused, backend.VMStateUnknown} {
+	for _, state := range []backend.VMState{backend.VMStateUnknown} {
 		t.Run(string(state), func(t *testing.T) {
 			var rec stopRecord
 			opts := setupStoppedInstance(t, state, &rec)
@@ -180,5 +214,219 @@ func TestRunStop_LeavesNonStoppedVMAlone(t *testing.T) {
 				t.Errorf("%s VM: stopped=%v egressRemoved=%v, want nothing", state, rec.stopped, rec.egressRemoved)
 			}
 		})
+	}
+}
+
+// swapStopPollInterval zeroes the graceful-shutdown poll delay for tests.
+func swapStopPollInterval(t *testing.T) {
+	t.Helper()
+	prev := stopPollInterval
+	stopPollInterval = 0
+	t.Cleanup(func() { stopPollInterval = prev })
+}
+
+func recordingBackend(vm *mock.VMManager) *mock.Backend {
+	return &mock.Backend{VMFunc: func() backend.VMManager { return vm }}
+}
+
+func TestGracefulStop_PausedResumesFirst(t *testing.T) {
+	swapStopPollInterval(t)
+
+	var calls []string
+	resumed := false
+	stopped := false
+	vm := &mock.VMManager{
+		ResumeFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "resume")
+			resumed = true
+			return nil
+		},
+		StopFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "stop")
+			stopped = true
+			return nil
+		},
+		ForceStopFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "forcestop")
+			return nil
+		},
+		StateFunc: func(name string) backend.VMState {
+			switch {
+			case stopped:
+				return backend.VMStateStopped
+			case resumed:
+				return backend.VMStateRunning
+			default:
+				return backend.VMStatePaused
+			}
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := gracefulStop(context.Background(), &buf, recordingBackend(vm), "dev", true); err != nil {
+		t.Fatalf("gracefulStop: %v", err)
+	}
+	want := []string{"resume", "stop"}
+	if !slices.Equal(calls, want) {
+		t.Errorf("calls = %v, want %v", calls, want)
+	}
+	if !strings.Contains(buf.String(), "resuming for graceful shutdown") {
+		t.Errorf("output missing resume notice: %q", buf.String())
+	}
+}
+
+func TestGracefulStop_ResumeFailsForceStops(t *testing.T) {
+	swapStopPollInterval(t)
+
+	var calls []string
+	vm := &mock.VMManager{
+		ResumeFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "resume")
+			return errors.New("disk still full")
+		},
+		StopFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "stop")
+			return nil
+		},
+		ForceStopFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "forcestop")
+			return nil
+		},
+		// Still paused after the failed resume — graceful is impossible.
+		StateFunc: func(name string) backend.VMState { return backend.VMStatePaused },
+	}
+
+	var buf bytes.Buffer
+	if err := gracefulStop(context.Background(), &buf, recordingBackend(vm), "dev", true); err != nil {
+		t.Fatalf("gracefulStop: %v", err)
+	}
+	want := []string{"resume", "forcestop"}
+	if !slices.Equal(calls, want) {
+		t.Errorf("calls = %v, want %v (graceful Stop must be skipped when resume fails)", calls, want)
+	}
+}
+
+func TestGracefulStop_ResumeFailsButUnpausedContinuesGraceful(t *testing.T) {
+	swapStopPollInterval(t)
+
+	// Race: something else resumed the VM between the caller's paused snapshot
+	// and our Resume call. Resume errors, but the guest is healthy — it must
+	// get a graceful shutdown, not a hard kill.
+	var calls []string
+	stopped := false
+	vm := &mock.VMManager{
+		ResumeFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "resume")
+			return errors.New("domain is not paused")
+		},
+		StopFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "stop")
+			stopped = true
+			return nil
+		},
+		ForceStopFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "forcestop")
+			return nil
+		},
+		StateFunc: func(name string) backend.VMState {
+			if stopped {
+				return backend.VMStateStopped
+			}
+			return backend.VMStateRunning
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := gracefulStop(context.Background(), &buf, recordingBackend(vm), "dev", true); err != nil {
+		t.Fatalf("gracefulStop: %v", err)
+	}
+	want := []string{"resume", "stop"}
+	if !slices.Equal(calls, want) {
+		t.Errorf("calls = %v, want %v (a no-longer-paused VM must not be force-stopped)", calls, want)
+	}
+}
+
+func TestGracefulStop_RepauseMidShutdownForceStops(t *testing.T) {
+	swapStopPollInterval(t)
+
+	forceStopped := false
+	vm := &mock.VMManager{
+		ForceStopFunc: func(ctx context.Context, name string) error {
+			forceStopped = true
+			return nil
+		},
+		// The guest re-paused mid-shutdown and never halts on its own.
+		StateFunc: func(name string) backend.VMState { return backend.VMStatePaused },
+	}
+
+	var buf bytes.Buffer
+	if err := gracefulStop(context.Background(), &buf, recordingBackend(vm), "dev", false); err != nil {
+		t.Fatalf("gracefulStop: %v", err)
+	}
+	if !forceStopped {
+		t.Error("a VM stuck in paused must be force-stopped, not reported as stopped")
+	}
+}
+
+func TestGracefulStop_DiedAfterResumeStillSucceeds(t *testing.T) {
+	swapStopPollInterval(t)
+
+	// The guest exits immediately after resume (fatal pending I/O error):
+	// Stop() errors on the now-halted VM, but the stop must succeed so the
+	// caller proceeds to daemon/egress cleanup.
+	var calls []string
+	resumed := false
+	vm := &mock.VMManager{
+		ResumeFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "resume")
+			resumed = true
+			return nil
+		},
+		StopFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "stop")
+			return errors.New("domain is not running")
+		},
+		ForceStopFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "forcestop")
+			return nil
+		},
+		StateFunc: func(name string) backend.VMState {
+			if resumed {
+				return backend.VMStateStopped
+			}
+			return backend.VMStatePaused
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := gracefulStop(context.Background(), &buf, recordingBackend(vm), "dev", true); err != nil {
+		t.Fatalf("gracefulStop must tolerate a VM that halted before Stop: %v", err)
+	}
+	want := []string{"resume", "stop"}
+	if !slices.Equal(calls, want) {
+		t.Errorf("calls = %v, want %v", calls, want)
+	}
+}
+
+func TestStopVM_ForcePausedSkipsResume(t *testing.T) {
+	var calls []string
+	vm := &mock.VMManager{
+		ResumeFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "resume")
+			return nil
+		},
+		ForceStopFunc: func(ctx context.Context, name string) error {
+			calls = append(calls, "forcestop")
+			return nil
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := stopVM(context.Background(), &buf, recordingBackend(vm), "dev", true, true); err != nil {
+		t.Fatalf("stopVM: %v", err)
+	}
+	want := []string{"forcestop"}
+	if !slices.Equal(calls, want) {
+		t.Errorf("calls = %v, want %v (--force must not resume first)", calls, want)
 	}
 }

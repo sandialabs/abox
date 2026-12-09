@@ -261,6 +261,26 @@ func TestRequestHardStop_Body(t *testing.T) {
 	}
 }
 
+func TestRequestResume_Body(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			State string `json:"state"`
+		}
+		_ = decodeJSON(r, &body)
+		got = body.State
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	if err := RequestResume(httpToRESTfulURI(srv.URL)); err != nil {
+		t.Fatalf("RequestResume() error: %v", err)
+	}
+	if got != "Resume" {
+		t.Errorf("posted state = %q, want Resume", got)
+	}
+}
+
 func TestRequestStop_ErrorStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "nope", http.StatusBadRequest)
