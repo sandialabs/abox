@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -329,8 +330,9 @@ func libvirtAccessRelevant() bool {
 // PATH check otherwise — keeping non-darwin behavior byte-identical. It also
 // returns any platform note (install/upgrade guidance).
 //
-// Both the interactive check (checkOne) and the quiet startup check (RunQuiet)
-// route through this so the two paths can never diverge on where a tool lives.
+// Every probe (CheckTools, and through it the interactive check, the quiet
+// startup check, and doctor) routes through this so no two paths can diverge
+// on where a tool lives.
 // Note: platformResolveTool may return ok=true with an empty path to mean
 // "handled, but not installed" (vmnet-helper/sshfs), so an empty path counts as
 // NOT found.
@@ -347,58 +349,118 @@ func toolFound(name string) bool {
 	return found
 }
 
-// checkOne probes a single tool, prints its status line (unless quiet), and
-// returns true when a required tool is missing (so callers can collect it).
-// Shared by the common dependency loop and the per-backend tool loop so both
-// use identical formatting and missing-collection logic.
-func checkOne(w io.Writer, quiet bool, name string, required bool, usedBy string) (missing bool) {
-	found, note := resolveTool(name)
+// ToolStatus is one tool's resolved availability, for diagnostic consumers
+// (doctor) and the check-deps renderers.
+type ToolStatus struct {
+	Name     string
+	Found    bool
+	Required bool
+	UsedBy   string
+	Note     string // platform note (install/upgrade guidance); may be set even when found
+	Hint     string // install hint from the dependency table or the backend Tool declaration
+}
 
-	if !quiet {
-		status := "ok"
-		if !found {
-			if required {
-				status = "missing"
-			} else {
-				status = fmt.Sprintf("missing (optional, needed for '%s')", usedBy)
-			}
-		}
-		fmt.Fprintf(w, "  %-12s %s\n", name, status)
-		if note != "" {
-			fmt.Fprintf(w, "               %s\n", note)
-		}
+// CheckTools probes the platform-applicable common dependencies plus every
+// registered backend's declared tools: selectedBackend's tools are required,
+// other backends' optional. An empty or unregistered selectedBackend resolves
+// via ABOX_BACKEND / the registry default. This is the single tool-probing
+// implementation shared by check-deps and doctor.
+func CheckTools(selectedBackend string) []ToolStatus {
+	if selectedBackend == "" || !backend.IsRegistered(selectedBackend) {
+		selectedBackend = selectedBackendName()
 	}
 
-	return !found && required
+	var statuses []ToolStatus
+	for _, dep := range applicableDependencies() {
+		statuses = append(statuses, toolStatus(dep.name, dep.required, dep.usedBy, dep.hint))
+	}
+
+	// Merge in each backend's uniquely-required tools, selected backend first,
+	// then the rest alphabetically, for deterministic output.
+	byBackend := backend.RequiredToolsByBackend()
+	for _, name := range sortedBackendNames(byBackend, selectedBackend) {
+		required := name == selectedBackend
+		for _, tool := range byBackend[name] {
+			statuses = append(statuses, toolStatus(tool.Name, required, tool.UsedBy, tool.Hint))
+		}
+	}
+	return statuses
+}
+
+// toolStatus probes one tool and assembles its status.
+func toolStatus(name string, required bool, usedBy, hint string) ToolStatus {
+	found, note := resolveTool(name)
+	if hint == "" {
+		hint = genericHint
+	}
+	return ToolStatus{Name: name, Found: found, Required: required, UsedBy: usedBy, Note: note, Hint: hint}
+}
+
+// MissingRequired returns the names of required-but-missing tools.
+func MissingRequired(statuses []ToolStatus) []string {
+	var missing []string
+	for _, ts := range statuses {
+		if ts.Required && !ts.Found {
+			missing = append(missing, ts.Name)
+		}
+	}
+	return missing
+}
+
+// alternativeGroups lists the either-or tool groups: every group needs at
+// least one installed member, but no single member is individually required
+// (which is why MissingRequired alone cannot catch an unsatisfied group).
+var alternativeGroups = []struct {
+	purpose string
+	members []string
+}{
+	{purpose: "privilege escalation", members: []string{depPkexec, depSudo}},
+	{purpose: "ISO creation", members: []string{depGenisoimage, depXorriso}},
+}
+
+// UnsatisfiedAlternatives returns a description for each either-or tool group
+// with no installed member, e.g. "no ISO creation tool (need genisoimage or
+// xorriso)".
+func UnsatisfiedAlternatives() []string {
+	return unsatisfiedAlternatives(toolFound)
+}
+
+// unsatisfiedAlternatives is the pure core of UnsatisfiedAlternatives.
+func unsatisfiedAlternatives(found func(string) bool) []string {
+	var unsatisfied []string
+	for _, g := range alternativeGroups {
+		if !slices.ContainsFunc(g.members, found) {
+			unsatisfied = append(unsatisfied, fmt.Sprintf("no %s tool (need %s)", g.purpose, strings.Join(g.members, " or ")))
+		}
+	}
+	return unsatisfied
+}
+
+// printToolStatus renders one tool's status line in the check-deps format.
+func printToolStatus(w io.Writer, ts ToolStatus) {
+	status := "ok"
+	if !ts.Found {
+		if ts.Required {
+			status = "missing"
+		} else {
+			status = fmt.Sprintf("missing (optional, needed for '%s')", ts.UsedBy)
+		}
+	}
+	fmt.Fprintf(w, "  %-12s %s\n", ts.Name, status)
+	if ts.Note != "" {
+		fmt.Fprintf(w, "               %s\n", ts.Note)
+	}
 }
 
 func checkAllDependencies(w io.Writer, quiet bool) []string {
-	var missingRequired []string
-	for _, dep := range applicableDependencies() {
-		if checkOne(w, quiet, dep.name, dep.required, dep.usedBy) {
-			missingRequired = append(missingRequired, dep.name)
-		}
-	}
-
-	// Merge in each backend's uniquely-required tools: the selected backend's
-	// tools are required, other registered backends' tools are optional. Sort
-	// the backend names (selected first, then alphabetical) for deterministic
-	// output.
-	byBackend := backend.RequiredToolsByBackend()
-	selected := selectedBackendName()
-	for _, name := range sortedBackendNames(byBackend, selected) {
-		required := name == selected
-		for _, tool := range byBackend[name] {
-			if checkOne(w, quiet, tool.Name, required, tool.UsedBy) {
-				missingRequired = append(missingRequired, tool.Name)
-			}
-		}
-	}
-
+	statuses := CheckTools("")
 	if !quiet {
+		for _, ts := range statuses {
+			printToolStatus(w, ts)
+		}
 		fmt.Fprintln(w)
 	}
-	return missingRequired
+	return MissingRequired(statuses)
 }
 
 // sortedBackendNames returns the keys of byBackend with selected first (when
@@ -417,24 +479,25 @@ func sortedBackendNames(byBackend map[string][]backend.Tool, selected string) []
 	return names
 }
 
+// validateToolPairs fails when an either-or tool group (see alternativeGroups)
+// has no installed member. Probes via toolFound so off-PATH platform resolvers
+// apply, matching every other checking path.
 func validateToolPairs(w io.Writer, quiet bool) error {
-	// Check that at least one privilege escalation method is available
-	if checkExecutable(depPkexec) != nil && checkExecutable(depSudo) != nil {
+	for _, g := range alternativeGroups {
+		if slices.ContainsFunc(g.members, toolFound) {
+			continue
+		}
 		if quiet {
 			return &cmdutil.ErrSilent{}
 		}
-		fmt.Fprintln(w, "Error: no privilege escalation tool available (need pkexec or sudo)")
-		return errors.New("no privilege escalation tool available")
-	}
-
-	// Check that at least one ISO creation tool is available
-	if checkExecutable(depGenisoimage) != nil && checkExecutable(depXorriso) != nil {
-		if quiet {
-			return &cmdutil.ErrSilent{}
+		fmt.Fprintf(w, "Error: no %s tool available (need %s)\n", g.purpose, strings.Join(g.members, " or "))
+		var hint strings.Builder
+		hint.WriteString(installHint(g.members[0]))
+		for _, m := range g.members[1:] {
+			hint.WriteString("  (or: " + installHint(m) + ")")
 		}
-		fmt.Fprintln(w, "Error: no ISO creation tool available (need genisoimage or xorriso)")
-		fmt.Fprintf(w, "  Install: %s  (or: %s)\n", installHint(depGenisoimage), installHint(depXorriso))
-		return errors.New("no ISO creation tool available")
+		fmt.Fprintf(w, "  Install: %s\n", hint.String())
+		return fmt.Errorf("no %s tool available", g.purpose)
 	}
 	return nil
 }
@@ -483,6 +546,9 @@ func checkExecutable(name string) error {
 	return fmt.Errorf("%s: executable file not found", name)
 }
 
+// genericHint is the install hint for tools with no specific guidance.
+const genericHint = "check your package manager"
+
 func installHint(name string) string {
 	for _, dep := range dependencies {
 		if dep.name == name && dep.hint != "" {
@@ -498,7 +564,7 @@ func installHint(name string) string {
 			}
 		}
 	}
-	return "check your package manager"
+	return genericHint
 }
 
 // warnFirewalld prints a warning if firewalld is active, since it can
@@ -522,37 +588,18 @@ func warnFirewalld(w io.Writer) {
 
 // RunQuiet runs dependency checks without output, returns true if all pass.
 //
-// It routes every tool probe through toolFound (not raw checkExecutable) so the
-// quiet startup check resolves off-PATH, platform-specific tools identically to
-// the interactive `abox check-deps` — otherwise, e.g., a correctly-installed
-// macOS vmnet-helper (in a Homebrew libexec dir, off PATH) would be reported
-// missing here while check-deps reports it OK.
+// It is built on CheckTools so the quiet startup check resolves off-PATH,
+// platform-specific tools identically to the interactive `abox check-deps` and
+// to doctor — otherwise, e.g., a correctly-installed macOS vmnet-helper (in a
+// Homebrew libexec dir, off PATH) would be reported missing here while
+// check-deps reports it OK. (CheckTools also probes optional tools whose result
+// is ignored here; those probes are cheap PATH lookups.)
 func RunQuiet() bool {
-	// Check required dependencies
-	for _, dep := range applicableDependencies() {
-		if dep.required {
-			if !toolFound(dep.name) {
-				return false
-			}
-		}
-	}
-
-	// Check that at least one privilege escalation method is available
-	if !toolFound(depPkexec) && !toolFound(depSudo) {
+	if len(MissingRequired(CheckTools(""))) > 0 {
 		return false
 	}
-
-	// Check that at least one ISO creation tool is available
-	if !toolFound(depGenisoimage) && !toolFound(depXorriso) {
+	if len(UnsatisfiedAlternatives()) > 0 {
 		return false
-	}
-
-	// Check the selected backend's uniquely-required tools (not other backends').
-	byBackend := backend.RequiredToolsByBackend()
-	for _, tool := range byBackend[selectedBackendName()] {
-		if !toolFound(tool.Name) {
-			return false
-		}
 	}
 
 	// Check libvirt group membership — only when libvirt is the selected backend.

@@ -46,7 +46,7 @@ var blackholingRouteTypes = map[string]bool{
 func parseLinuxRouted(out string) bool {
 	for line := range strings.SplitSeq(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 0 || fields[0] == "default" {
+		if len(fields) == 0 || fields[0] == defaultDestination {
 			continue
 		}
 		dst := fields[0]

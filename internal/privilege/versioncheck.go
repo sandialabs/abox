@@ -79,30 +79,27 @@ func commitsMatch(a, b string) bool {
 // Known limitation: two plain `go build` binaries both report "dev"/"none"
 // and therefore match silently.
 func CheckHelperVersion(replyBody string) error {
-	cliVersion := fmt.Sprintf("%s (%s)", version.Version, version.Commit)
-
-	// mismatch applies the release-strict, dev-warn policy to msg.
-	mismatch := func(msg string) error {
-		if isReleaseVersion(version.Version) {
-			return errors.New(msg)
-		}
-		return &HelperVersionWarning{msg: msg}
-	}
-
 	fields := strings.Fields(replyBody)
 	switch {
 	case len(fields) == 0 || fields[0] != pingResponsePrefix:
 		return fmt.Errorf("unexpected ping reply from privilege helper: %q", replyBody)
 	case len(fields) == 1:
 		// Old helper that predates version reporting: replied with a bare "pong".
-		return mismatch(fmt.Sprintf("privilege helper is too old to report its version; "+
+		return versionMismatch(fmt.Sprintf("privilege helper is too old to report its version; "+
 			"reinstall the helper with 'make install-helper' (or your package manager) so it matches the CLI (%s)",
-			cliVersion))
+			cliVersion()))
 	case len(fields) != 3:
 		return fmt.Errorf("malformed ping reply from privilege helper: %q", replyBody)
 	}
+	return CompareHelperVersion(fields[1], fields[2])
+}
 
-	helperVersion, helperCommit := fields[1], fields[2]
+// CompareHelperVersion applies CheckHelperVersion's matching rules and
+// release-strict, dev-warn policy to a helper version and commit obtained some
+// other way (doctor reads them from `abox-helper --version` rather than
+// spawning the helper): nil on a match, a *HelperVersionWarning for a dev
+// CLI's mismatch, an error for a release CLI's.
+func CompareHelperVersion(helperVersion, helperCommit string) error {
 	if strings.TrimPrefix(helperVersion, "v") == strings.TrimPrefix(version.Version, "v") &&
 		commitsMatch(helperCommit, version.Commit) {
 		return nil
@@ -111,7 +108,20 @@ func CheckHelperVersion(replyBody string) error {
 	// %q for the helper-reported fields: they come from the remote peer, and
 	// quoting escapes any control characters (e.g. terminal escapes) before
 	// the string reaches the user's terminal.
-	return mismatch(fmt.Sprintf("privilege helper version mismatch: helper is %q (commit %q) but CLI is %s; "+
+	return versionMismatch(fmt.Sprintf("privilege helper version mismatch: helper is %q (commit %q) but CLI is %s; "+
 		"reinstall the helper with 'make install-helper' (or your package manager) so it matches the CLI",
-		helperVersion, helperCommit, cliVersion))
+		helperVersion, helperCommit, cliVersion()))
+}
+
+// cliVersion renders this binary's version and commit for mismatch messages.
+func cliVersion() string {
+	return fmt.Sprintf("%s (%s)", version.Version, version.Commit)
+}
+
+// versionMismatch applies the release-strict, dev-warn policy to msg.
+func versionMismatch(msg string) error {
+	if isReleaseVersion(version.Version) {
+		return errors.New(msg)
+	}
+	return &HelperVersionWarning{msg: msg}
 }

@@ -423,6 +423,57 @@ type EnforcementAuthority interface {
 	EnforcementIsAuthoritative() bool
 }
 
+// DiagSeverity grades a backend Diagnostic for doctor-style reporting.
+type DiagSeverity int
+
+const (
+	// DiagFail flags a condition that breaks or will break the instance. It is
+	// deliberately the zero value so a Diagnostic whose code path forgets to
+	// set Severity fails closed — a silent pass would hide a broken probe
+	// (mirrors doctor's CheckResult, whose zero value is also a failure).
+	DiagFail DiagSeverity = iota
+	// DiagOK means the probed condition is healthy.
+	DiagOK
+	// DiagWarn flags an advisory finding that does not break the instance
+	// (e.g. recorded state drifted but the live state is functional).
+	DiagWarn
+	// DiagSkip means the probe did not apply (e.g. requires a running VM).
+	DiagSkip
+)
+
+// Diagnostic is one backend-reported health finding for diagnostic callers
+// (doctor). Name is the user-visible check name; Details and Hint follow the
+// doctor conventions (Details shown always, Hint only on warn/fail).
+type Diagnostic struct {
+	Name     string
+	Severity DiagSeverity
+	Details  string
+	Hint     string
+}
+
+// Diagnoser is an optional capability a Backend may implement to contribute
+// backend-specific health checks to diagnostic callers (doctor). It keeps
+// backend internals (helper processes, hypervisor tooling, host routes) out of
+// command packages: doctor type-asserts the capability and renders whatever
+// the backend reports. Both methods MUST be unprivileged (never trigger an
+// escalation prompt) and bounded (every probe carries its own timeout).
+type Diagnoser interface {
+	// DiagnoseHost reports host-level findings independent of any one instance:
+	// required tooling, host services, kernel devices, firewall wiring, and
+	// orphaned backend resources. knownInstances lists the names of all
+	// configured instances so implementations can flag backend resources that
+	// belong to none of them. A nil slice means the caller could not determine
+	// the list: implementations MUST NOT treat nil as "no instances" — an
+	// orphan-style comparison against nil would flag every live instance's
+	// resources — and must skip such findings instead. An empty non-nil slice
+	// means "no instances configured".
+	DiagnoseHost(ctx context.Context, knownInstances []string) []Diagnostic
+	// DiagnoseInstance reports per-instance backend health: host routes to the
+	// guest, helper/VM process consistency, crash evidence. vmRunning tells the
+	// implementation whether running-VM-only probes apply.
+	DiagnoseInstance(ctx context.Context, inst *config.Instance, vmRunning bool) []Diagnostic
+}
+
 // MonitorTransport abstracts how Tetragon events travel from the guest to the
 // host monitor daemon. Backends differ only in the device the in-guest agent
 // writes events to; the host daemon always reads them from the instance's
