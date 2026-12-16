@@ -25,7 +25,6 @@ import (
 	initcmd "github.com/sandialabs/abox/pkg/cmd/init"
 	"github.com/sandialabs/abox/pkg/cmd/list"
 	"github.com/sandialabs/abox/pkg/cmd/logs"
-	"github.com/sandialabs/abox/pkg/cmd/migrate"
 	"github.com/sandialabs/abox/pkg/cmd/monitor"
 	"github.com/sandialabs/abox/pkg/cmd/net"
 	"github.com/sandialabs/abox/pkg/cmd/overrides"
@@ -210,7 +209,6 @@ func addSubcommands(cmd *cobra.Command, f *factory.Factory) {
 	addGroupedCommand(cmd, restart.NewCmdRestart(f, nil), groupLifecycle)
 	addGroupedCommand(cmd, status.NewCmdStatus(f, nil), groupLifecycle)
 	addGroupedCommand(cmd, list.NewCmdList(f, nil), groupLifecycle)
-	addGroupedCommand(cmd, migrate.NewCmdMigrate(f, nil), groupLifecycle)
 
 	// Security commands
 	addGroupedCommand(cmd, net.NewCmdNet(f), groupSecurity)

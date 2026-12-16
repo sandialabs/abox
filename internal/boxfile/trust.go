@@ -67,6 +67,14 @@ func SecuritySummary(b *Boxfile) []string {
 		out = append(out, "dns.upstream redirects guest DNS to "+b.DNS.Upstream)
 	}
 
+	// Explicit subnet: the instance network becomes a connected route on the
+	// host, so host traffic to this /24 is delivered to the guest bridge. A
+	// hostile choice can shadow a host-reachable range (e.g. the network holding
+	// the host's DNS server). Empty = auto-allocated from the subnet pool.
+	if b.Subnet != "" {
+		out = append(out, "subnet places the instance network on "+b.Subnet+" (host traffic to this range is routed to the guest)")
+	}
+
 	return out
 }
 

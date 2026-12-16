@@ -184,7 +184,7 @@ func DomainXMLWithOptions(inst *config.Instance, paths *config.Paths, opts Domai
 	// Create a safe copy with escaped values for XML
 	data := domainTemplateData{
 		Name:             escapeXML(inst.Name),
-		VMName:           escapeXML(inst.ResolvedVMName()),
+		VMName:           escapeXML(config.DomainNameFor(os.Getuid(), inst.Name)),
 		UUID:             opts.UUID, // UUID is already from libvirt, no escaping needed
 		Memory:           inst.Memory,
 		CPUs:             inst.CPUs,
@@ -216,15 +216,15 @@ func DomainXMLWithOptions(inst *config.Instance, paths *config.Paths, opts Domai
 	// A custom template must emit the resolved (per-user) domain name in its
 	// <name> element. A template written against the pre-multi-user variable list
 	// hardcodes abox-{{.Name}}, which renders a DIFFERENT name than every
-	// lifecycle lookup resolves to (ResolvedVMName) — the VM would define under
+	// lifecycle lookup uses (config.DomainNameFor) — the VM would define under
 	// one name and fail every start/stop/remove afterward, and on a shared host
 	// collide on the legacy name. Fail closed here rather than defining an
 	// unreachable domain. The built-in template uses {{.VMName}}, so this only
 	// ever gates overrides.
 	if opts.CustomTemplate != "" {
-		if got := domainNameFromXML(buf.String()); got != inst.ResolvedVMName() {
+		if got := domainNameFromXML(buf.String()); got != config.DomainNameFor(os.Getuid(), inst.Name) {
 			return "", fmt.Errorf("custom domain template <name> is %q, must be %q "+
-				"(use {{.VMName}} for the <name> element, not abox-{{.Name}})", got, inst.ResolvedVMName())
+				"(use {{.VMName}} for the <name> element, not abox-{{.Name}})", got, config.DomainNameFor(os.Getuid(), inst.Name))
 		}
 	}
 
@@ -383,7 +383,7 @@ func NWFilterXML(inst *config.Instance, uuid string, guestDNSPort int) (string, 
 		GuestDNSPort int
 	}{
 		Name:         escapeXML(inst.Name),
-		FilterName:   escapeXML(inst.ResolvedFilterName()),
+		FilterName:   escapeXML(config.FilterNameFor(os.Getuid(), inst.Name)),
 		UUID:         uuid, // UUID is already from libvirt, no escaping needed
 		Gateway:      escapeXML(inst.Gateway),
 		DNSPort:      inst.DNS.Port,
@@ -519,13 +519,6 @@ func NetworkExists(name string) bool {
 	return virshOutputContainsLine(name, "net-list", "--all", "--name")
 }
 
-// NetworkDefined is NetworkExists with the listing error propagated. Use it
-// where a false answer authorizes skipping (or performing) a destructive step —
-// a transient virsh failure must not read as "absent" there.
-func NetworkDefined(name string) (bool, error) {
-	return virshOutputContainsLineErr(name, "net-list", "--all", "--name")
-}
-
 // NetworkIsActive checks if a network is active.
 func NetworkIsActive(name string) bool {
 	return virshOutputContainsLine(name, "net-list", "--name")
@@ -592,18 +585,13 @@ func DeleteDomain(name string) error {
 	return nil
 }
 
-// UndefineDomain removes a libvirt domain definition WITHOUT deleting its storage.
-// Used by the resource-name upgrade, which renames an instance's domain by
-// undefining the old name and letting the next start redefine it under the new
-// name against the SAME (unmoved) disk — so --remove-all-storage must NOT be used
-// here. --snapshots-metadata is deliberately NOT passed either: snapshot metadata
-// records would be silently dropped (breaking `abox snapshot list/restore` for
-// them), so a domain that still carries snapshots must fail the undefine loudly —
-// the upgrade checks for snapshots first and refuses with guidance. The caller is
-// responsible for ensuring the domain is stopped.
-func UndefineDomain(name string) error {
-	logging.Debug("undefining libvirt domain (keeping storage)", "domain", name)
-	if _, err := virsh("undefine", name); err != nil {
+// UndefineDomainDiscardingSnapshots undefines a stopped domain, keeping its
+// storage but discarding its snapshot metadata (libvirt refuses to undefine a
+// domain that still has snapshots). Only for removal, where the disk holding
+// the snapshots is deleted right after.
+func UndefineDomainDiscardingSnapshots(name string) error {
+	logging.Debug("undefining libvirt domain (keeping storage, discarding snapshot metadata)", "domain", name)
+	if _, err := virsh("undefine", name, "--snapshots-metadata"); err != nil {
 		return fmt.Errorf("failed to undefine domain: %w", err)
 	}
 	return nil
@@ -639,25 +627,6 @@ func ListNetworkSubnetsExcluding(exclude string) []*net.IPNet {
 		subnets = append(subnets, networkSubnets(name)...)
 	}
 	return subnets
-}
-
-// NetworkSubnets returns the IPv4 CIDRs a single named network declares. Used
-// to verify that a network found under a shared (legacy) name actually belongs
-// to an instance — one of its subnets matching the instance's recorded subnet —
-// before tearing it down (see DomainDiskPaths for the same reasoning on
-// domains). A failure to inspect is an ERROR, distinct from a readable network
-// with no usable IPv4 <ip>: ownership-gated teardown must fail closed on a
-// probe failure.
-func NetworkSubnets(name string) ([]*net.IPNet, error) {
-	out, err := virsh("net-dumpxml", name)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get network XML for %s: %w", name, err)
-	}
-	subnets, err := parseNetworkSubnets(out)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse network XML for %s: %w", name, err)
-	}
-	return subnets, nil
 }
 
 // networkSubnets returns the IPv4 CIDRs of a libvirt network's <ip> elements, or
@@ -734,7 +703,6 @@ func DomainDefined(name string) (bool, error) {
 // virsh domstate output values.
 const (
 	domStateRunning = "running"
-	domStateShutOff = "shut off"
 	domStateUnknown = "unknown"
 )
 
@@ -745,19 +713,6 @@ func DomainIsRunning(name string) bool {
 		return false
 	}
 	return strings.TrimSpace(output) == domStateRunning
-}
-
-// DomainIsShutOff reports whether a domain is positively in the "shut off"
-// state. Unlike !DomainIsRunning this fails CLOSED: a paused or pmsuspended
-// domain (an active qemu still holding its disk), and a transient domstate
-// error, all report false. Use it to gate operations that are only safe
-// against a fully inactive domain (e.g. the resource-name upgrade teardown).
-func DomainIsShutOff(name string) bool {
-	output, err := virsh("domstate", name)
-	if err != nil {
-		return false
-	}
-	return strings.TrimSpace(output) == domStateShutOff
 }
 
 // DomainState returns the state of a domain.
@@ -905,18 +860,6 @@ func CreateSnapshot(domainName, snapshotName, description string) error {
 	}
 	_, err := virsh(args...)
 	return err
-}
-
-// DomainHasSnapshots reports whether a domain carries libvirt snapshot metadata.
-// Best-effort false on error: callers use it as a pre-check to produce a good
-// error message, with the bare `virsh undefine` still failing loudly on any
-// snapshot-carrying domain the check missed.
-func DomainHasSnapshots(domainName string) bool {
-	output, err := virsh("snapshot-list", domainName, "--name")
-	if err != nil {
-		return false
-	}
-	return strings.TrimSpace(output) != ""
 }
 
 // ListSnapshots returns a list of snapshots for a domain.

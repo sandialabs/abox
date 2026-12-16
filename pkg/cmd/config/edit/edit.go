@@ -9,6 +9,7 @@ import (
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/internal/daemon"
+	"github.com/sandialabs/abox/internal/instance"
 	"github.com/sandialabs/abox/internal/logging"
 	"github.com/sandialabs/abox/internal/validation"
 	"github.com/sandialabs/abox/pkg/cmd/completion"
@@ -108,6 +109,9 @@ func runEdit(cmd *cobra.Command, opts *Options, name string) error {
 
 	inst, paths, err := config.Load(name)
 	if err != nil {
+		return err
+	}
+	if err := instance.RequireCurrent(inst); err != nil {
 		return err
 	}
 

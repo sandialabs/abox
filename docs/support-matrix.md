@@ -12,8 +12,12 @@ The three backends are:
 | Backend | Host OS | Hypervisor | Status |
 |---------|---------|------------|--------|
 | **libvirt** | Linux | QEMU/KVM via libvirt | Default, fully supported |
-| **vfkit** | macOS | Apple Virtualization.framework via vfkit | Default on macOS, supported |
+| **vfkit** | macOS | Apple Virtualization.framework via vfkit | Default on macOS, supported <sup>[†]</sup> |
 | **vmware** | Linux / macOS / Windows | VMware Workstation Pro / Fusion via `vmrun` | Experimental (opt-in via `ABOX_BACKEND=vmware`) |
+
+<sup>[†]</sup> The v0.11.0 multi-user changes on macOS (per-user pf anchors,
+runtime-socket location) are covered by unit tests only; the e2e matrix for
+v0.11.0 ran on libvirt.
 
 ## Capability Matrix
 

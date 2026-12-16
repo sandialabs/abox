@@ -3,7 +3,7 @@
 //
 //   - PfBase (darwin, pf_darwin.go) — the pf (pfctl) machinery used by every macOS
 //     backend (vfkit and vmware/Fusion), which confine a guest with a per-instance
-//     pf anchor (abox/<instance>) keyed on the instance's deterministic /24 subnet.
+//     pf anchor (abox/u<uid>_<instance>) keyed on the instance's deterministic /24 subnet.
 //   - IptablesBase (!darwin, iptables.go) — the iptables machinery shared by the
 //     libvirt and vmware backends on Linux/Windows.
 //

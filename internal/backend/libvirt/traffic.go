@@ -34,7 +34,7 @@ type EgressController struct {
 // later, by Apply (which needs a running VM).
 func (e *EgressController) Define(ctx context.Context, inst *config.Instance, p backend.EgressPolicy) error {
 	// Get existing filter UUID if present, so we can update in-place.
-	existingUUID := virsh.GetNWFilterUUID(inst.ResolvedFilterName())
+	existingUUID := virsh.GetNWFilterUUID(filterName(inst.Name))
 
 	// The nwfilter is generated from the same policy that drives the host
 	// iptables rules below, so the two halves cannot drift.
@@ -54,13 +54,13 @@ func (e *EgressController) Define(ctx context.Context, inst *config.Instance, p 
 	enf, err := e.Enforcer()
 	if err != nil {
 		if newlyDefined {
-			_ = virsh.DeleteNWFilter(inst.ResolvedFilterName())
+			_ = virsh.DeleteNWFilter(filterName(inst.Name))
 		}
 		return err
 	}
 	if err := enf.Apply(ctx, inst.Bridge, p); err != nil {
 		if newlyDefined {
-			_ = virsh.DeleteNWFilter(inst.ResolvedFilterName())
+			_ = virsh.DeleteNWFilter(filterName(inst.Name))
 		}
 		return fmt.Errorf("failed to install host egress rules: %w", err)
 	}
@@ -71,7 +71,7 @@ func (e *EgressController) Define(ctx context.Context, inst *config.Instance, p 
 // Apply binds the nwfilter to the running VM's network interface, activating
 // L2 enforcement. The driver queue count must match the running VM's config.
 func (e *EgressController) Apply(ctx context.Context, inst *config.Instance) error {
-	return virsh.ApplyNWFilter(inst.ResolvedVMName(), inst.Bridge, inst.ResolvedFilterName(), inst.MACAddress, inst.CPUs)
+	return virsh.ApplyNWFilter(domainName(inst.Name), inst.Bridge, filterName(inst.Name), inst.MACAddress, inst.CPUs)
 }
 
 // Remove tears down enforcement (idempotent): it flushes the host-side iptables
@@ -85,7 +85,8 @@ func (e *EgressController) Apply(ctx context.Context, inst *config.Instance) err
 // teardown makes as much progress as possible.
 func (e *EgressController) Remove(ctx context.Context, inst *config.Instance) error {
 	// Flush host-side rules first so they never outlive the nwfilter.
-	manualCleanup := "remove leftover rules for " + inst.Bridge + " with: iptables -t nat -S | grep " + inst.Bridge
+	manualCleanup := "leftover rules are inert while the VM is stopped and are flushed by the next 'abox start' or 'abox remove'; to inspect them now: " +
+		"iptables -t nat -S | grep " + inst.Bridge + "; iptables -S | grep " + inst.Bridge + "; ip6tables -S | grep " + inst.Bridge
 	if enf, err := e.Enforcer(); err != nil {
 		backend.WarnEgressLeak("could not acquire egress enforcer to flush host rules; host iptables rules for the bridge may remain",
 			inst.Name, "bridge", inst.Bridge, manualCleanup, err)
@@ -94,7 +95,7 @@ func (e *EgressController) Remove(ctx context.Context, inst *config.Instance) er
 			inst.Name, "bridge", inst.Bridge, manualCleanup, err)
 	}
 
-	name := inst.ResolvedFilterName()
+	name := filterName(inst.Name)
 	if !virsh.NWFilterExists(name) {
 		return nil
 	}
@@ -106,7 +107,7 @@ func (e *EgressController) Remove(ctx context.Context, inst *config.Instance) er
 // privileged helper. It does NOT confirm the host iptables rules — see
 // VerifyEnforced for that.
 func (e *EgressController) Verify(ctx context.Context, inst *config.Instance) (bool, error) {
-	return virsh.NWFilterExists(inst.ResolvedFilterName()), nil
+	return virsh.NWFilterExists(filterName(inst.Name)), nil
 }
 
 // VerifyEnforced reports whether the privileged host-side rules (DNS REDIRECT +

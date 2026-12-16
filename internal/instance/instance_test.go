@@ -16,6 +16,13 @@ import (
 // data dir so LoadRequired/LoadRunning can find it.
 func seedInstance(t *testing.T) {
 	t.Helper()
+	seedInstanceWithBridge(t, config.GenerateBridgeName(os.Getuid(), "dev"))
+}
+
+// seedInstanceWithBridge is seedInstance with an explicit recorded bridge, so
+// tests can seed a pre-v0.11 (name-only bridge) libvirt instance.
+func seedInstanceWithBridge(t *testing.T, bridge string) {
+	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 
@@ -28,7 +35,8 @@ func seedInstance(t *testing.T) {
 		Memory:    2048,
 		Subnet:    "10.10.10.0/24",
 		Gateway:   "10.10.10.1",
-		Bridge:    config.GenerateBridgeName(os.Getuid(), name),
+		Backend:   "libvirt",
+		Bridge:    bridge,
 		IPAddress: "10.10.10.50",
 		Disk:      "20G",
 	}
@@ -120,6 +128,9 @@ func TestEnsureStopped(t *testing.T) {
 		// libvirt "in shutdown": QEMU still alive and holding the disk.
 		{"mid shutdown", false, backend.VMStateShutdown, "shutting down"},
 		{"crashed", false, backend.VMStateCrashed, ""},
+		// libvirt pmsuspended / idle / a failed domstate all map to Unknown
+		// with IsRunning false: QEMU may still hold the disk, so fail closed.
+		{"unknown not running", false, backend.VMStateUnknown, "unknown state"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -185,5 +196,40 @@ func TestPauseDetail(t *testing.T) {
 				t.Errorf("PauseDetail = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestLoadRequired_RefusesPreV011(t *testing.T) {
+	seedInstanceWithBridge(t, config.LegacyBridgeName("dev"))
+
+	_, _, err := LoadRequired("dev")
+	var hint *errhint.ErrHint
+	if !errors.As(err, &hint) {
+		t.Fatalf("LoadRequired error = %v, want an ErrHint", err)
+	}
+	for _, want := range []string{"abox export dev", "abox remove dev", "virsh -c qemu:///system shutdown abox-dev"} {
+		if !strings.Contains(hint.Hint, want) {
+			t.Errorf("hint %q lacks %q", hint.Hint, want)
+		}
+	}
+
+	// LoadAny (salvage and read-only commands) still loads it.
+	if _, _, err := LoadAny("dev"); err != nil {
+		t.Fatalf("LoadAny: %v", err)
+	}
+}
+
+func TestLoadRequired_RefusesForeignNames(t *testing.T) {
+	seedInstanceWithBridge(t, config.GenerateBridgeName(os.Getuid()+1, "dev"))
+
+	if _, _, err := LoadRequired("dev"); err == nil || !strings.Contains(err.Error(), "do not belong to the current user") {
+		t.Fatalf("LoadRequired error = %v, want foreign-names refusal", err)
+	}
+}
+
+func TestLoadRequired_CurrentNames(t *testing.T) {
+	seedInstance(t)
+	if _, _, err := LoadRequired("dev"); err != nil {
+		t.Fatalf("LoadRequired: %v", err)
 	}
 }

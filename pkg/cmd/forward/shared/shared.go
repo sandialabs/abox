@@ -138,13 +138,16 @@ func tunnelMatches(argv []string, entry ForwardEntry, target string) bool {
 	return foundSpec && foundTarget
 }
 
+// processInfoFn is a test seam over the platform-specific processInfo.
+var processInfoFn = processInfo
+
 // processIsTunnel reports whether pid is an ssh tunnel for entry (see
 // tunnelMatches) owned by the current user. The owner check stops another
 // local user from planting a look-alike process that abox would adopt as its
 // tunnel (and then skip restarting, or later signal). A vanished or unreadable
 // process does not match.
 func processIsTunnel(pid int, entry ForwardEntry, target string) bool {
-	argv, uid, err := processInfo(pid)
+	argv, uid, err := processInfoFn(pid)
 	if err != nil || uid != os.Getuid() {
 		return false
 	}

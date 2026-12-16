@@ -13,7 +13,7 @@ import (
 
 // EgressController implements backend.EgressController for the macOS/vfkit
 // backend using pfctl. It confines the guest with a per-instance pf anchor
-// (abox/<instance>) whose rules key on the instance's deterministic /24 subnet
+// (abox/u<uid>_<instance>) whose rules key on the instance's deterministic /24 subnet
 // (see firewall.BuildInstanceRules): a DNS rdr to the local dnsfilter, an IPv6
 // block on the VM's bridge, explicit allows for the HTTP-proxy/ICMP, and a
 // terminal default-deny.
@@ -95,7 +95,7 @@ func (e *EgressController) Define(ctx context.Context, inst *config.Instance, _ 
 // Apply loads the per-instance pf anchor. It runs AFTER VM start, so the vmnet
 // bridge is known: it resolves the bridge (reloading the instance from disk if
 // the in-memory copy is stale), builds the subnet-keyed ruleset, and loads it
-// into abox/<instance>. On success it writes an unprivileged marker so Verify can
+// into the per-user abox/u<uid>_<instance> anchor. On success it writes an unprivileged marker so Verify can
 // answer without privilege.
 func (e *EgressController) Apply(ctx context.Context, inst *config.Instance) error {
 	bridge, err := bridgeFor(inst)

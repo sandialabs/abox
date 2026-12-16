@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,6 +43,7 @@ import (
 	// backends, while still letting the harness resolve a backend by name for
 	// capability-based skips.
 	"github.com/sandialabs/abox/internal/config"
+	"github.com/sandialabs/abox/internal/sshutil"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 )
 
@@ -788,14 +790,11 @@ func (ti *testInstance) guestHasCommand(cmd string) bool {
 	return ti.ssh("command -v " + cmd).Success()
 }
 
-// tcpConnectCmd renders a bash /dev/tcp TCP connect probe to host:port: it exits
-// 0 on an established handshake and non-zero on refuse (bash connect failure) or
-// drop (the 3s timeout kills it, exit 124) — equivalent to python3's connect_ex.
-// bash is the login shell on every target image (unlike python3, which is absent
-// on the almalinux-8 minimal image), and /dev/tcp is a bash builtin, so this is
-// the portable primitive for the guest→host reachability gate.
+// tcpConnectCmd renders the guest→host TCP connect probe to host:port; see
+// sshutil.TCPProbeCommand (shared with abox doctor) for semantics and why it
+// uses bash /dev/tcp. host is always a config-derived IPv4 address here.
 func tcpConnectCmd(host string, port int) string {
-	return fmt.Sprintf("timeout 3 bash -c 'exec 3<>/dev/tcp/%s/%d'", host, port)
+	return sshutil.TCPProbeCommand(netip.MustParseAddr(host), uint16(port))
 }
 
 // guestCanConnect runs the TCP connect probe from inside the guest and returns the

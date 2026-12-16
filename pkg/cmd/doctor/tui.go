@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sandialabs/abox/internal/logutil"
+
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 	"github.com/sandialabs/abox/pkg/cmdutil"
@@ -106,7 +108,7 @@ func (m tuiModel) View() tea.View {
 	// Show any errors
 	if m.err != nil {
 		errorStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
-		sb.WriteString(errorStyle.Render(fmt.Sprintf("\nError: %v\n", m.err)))
+		sb.WriteString(errorStyle.Render(fmt.Sprintf("\nError: %s\n", logutil.SanitizeLine(m.err.Error()))))
 	}
 
 	// Show summary when done
@@ -230,6 +232,7 @@ func (m tuiModel) writeResultList(sb *strings.Builder, k resultKind) {
 		if kind(r) != k {
 			continue
 		}
+		r = r.forDisplay()
 		fmt.Fprintf(sb, "  - %s", r.Name)
 		if r.Details != "" {
 			fmt.Fprintf(sb, ": %s", r.Details)

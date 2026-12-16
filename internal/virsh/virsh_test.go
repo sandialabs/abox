@@ -2,6 +2,7 @@ package virsh
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -839,7 +840,7 @@ func TestDomainXMLWithOptions_CustomTemplate(t *testing.T) {
 	if !strings.Contains(xml, "4096") {
 		t.Error("XML should contain memory value from custom template")
 	}
-	if !strings.Contains(xml, "<name>"+inst.ResolvedVMName()+"</name>") {
+	if !strings.Contains(xml, "<name>"+config.DomainNameFor(os.Getuid(), inst.Name)+"</name>") {
 		t.Errorf("XML should carry the resolved domain name; got:\n%s", xml)
 	}
 }

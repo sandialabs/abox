@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/sandialabs/abox/internal/backend"
+	"github.com/sandialabs/abox/internal/backend/mock"
 	"github.com/sandialabs/abox/internal/iostreams"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 	"github.com/sandialabs/abox/pkg/cmdutil"
@@ -198,16 +199,15 @@ func TestFormatSize(t *testing.T) {
 	}
 }
 
-// TestIsStale_AgreesWithRemovalRecheck: every state isStale selects must pass
-// the !state.Active() recheck before removal, or `prune -n` promises removals
-// that `prune -f` always skips (e.g. a VM stuck in shutdown).
-func TestIsStale_AgreesWithRemovalRecheck(t *testing.T) {
+// TestIsStale: only positively halted VMs are stale. Discovery and the
+// pre-removal recheck both use vmIsStale, so `prune -n` and `prune -f` agree.
+func TestIsStale(t *testing.T) {
 	for _, state := range []backend.VMState{
 		backend.VMStateRunning, backend.VMStatePaused, backend.VMStateShutdown,
 		backend.VMStateStopped, backend.VMStateCrashed, backend.VMStateUnknown,
 	} {
 		if isStale(state) && state.Active() {
-			t.Errorf("state %q is selected as stale but skipped as active on removal", state)
+			t.Errorf("state %q is selected as stale but is active", state)
 		}
 	}
 	if !isStale(backend.VMStateStopped) || !isStale(backend.VMStateCrashed) {
@@ -215,5 +215,33 @@ func TestIsStale_AgreesWithRemovalRecheck(t *testing.T) {
 	}
 	if isStale(backend.VMStateShutdown) || isStale(backend.VMStateUnknown) {
 		t.Error("in-shutdown and unknown VMs must not be stale")
+	}
+}
+
+// TestVMIsStale_FailsClosed: an Unknown state is never stale, and an Unknown
+// State with a live process (EffectiveState → Running) is never stale either.
+func TestVMIsStale_FailsClosed(t *testing.T) {
+	tests := []struct {
+		name    string
+		state   backend.VMState
+		running bool
+		want    bool
+	}{
+		{"stopped", backend.VMStateStopped, false, true},
+		{"crashed", backend.VMStateCrashed, false, true},
+		{"unknown", backend.VMStateUnknown, false, false},
+		{"unknown but alive", backend.VMStateUnknown, true, false},
+		{"paused", backend.VMStatePaused, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vm := &mock.VMManager{
+				StateFunc:     func(string) backend.VMState { return tt.state },
+				IsRunningFunc: func(string) bool { return tt.running },
+			}
+			if got, _ := vmIsStale(vm, "dev"); got != tt.want {
+				t.Errorf("vmIsStale = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

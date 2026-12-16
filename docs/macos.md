@@ -180,7 +180,23 @@ Linux.
 
 ## PF Anchor Wiring
 
-abox installs per-instance `pfctl` rules into sub-anchors named `abox/<instance>`.
+abox installs per-instance `pfctl` rules into per-user sub-anchors named
+`abox/u<uid>_<instance>` (for example `abox/u501_dev`; very long instance names
+are shortened with a hash suffix to fit pf's 63-byte limit). The privilege
+helper derives the anchor from the connecting user's uid, so two users'
+same-named instances never share an anchor and one user cannot load into or
+flush another's. Inspect an instance's rules with
+`sudo pfctl -a abox/u$(id -u)_<instance> -sr` (and `-sn` for the DNS redirect),
+or list every abox anchor with `sudo pfctl -a abox -sA`.
+
+The helper also refuses to load an anchor for a subnet that another abox anchor
+already governs, so one user cannot claim another user's guest subnet.
+Instances created by abox v0.10.x used the older, unowned `abox/<instance>`
+name. `abox stop` flushes any such leftover anchor. Stop running instances with
+abox v0.10.x before upgrading; if one was running across the upgrade, stop it
+and start it again so its rules move to the per-user anchor (or flush the old
+anchor with `sudo pfctl -a abox/<instance> -F all`).
+
 The kernel only evaluates those rules if `/etc/pf.conf` references the abox
 anchors. On first start, abox inserts the references adjacent to Apple's default
 markers:

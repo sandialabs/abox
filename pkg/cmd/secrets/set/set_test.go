@@ -67,3 +67,38 @@ func TestRunSet_UnknownInstance(t *testing.T) {
 		t.Errorf("expected does-not-exist error, got %v", err)
 	}
 }
+
+func TestReadValue_FromEnvTrimsNewline(t *testing.T) {
+	t.Setenv("ABOX_TEST_SECRET", "sk-abc\r\n")
+	got, err := readValue(&Options{FromEnv: "ABOX_TEST_SECRET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "sk-abc" {
+		t.Errorf("got %q, want %q", got, "sk-abc")
+	}
+}
+
+func TestReadValue_RejectsInvalidHeaderValue(t *testing.T) {
+	dir := t.TempDir()
+	for name, val := range map[string]string{
+		"embedded newline": "sk-abc\nsk-def",
+		"embedded CR":      "sk-abc\rdef",
+		"NUL":              "sk-abc\x00",
+		"double newline":   "sk-abc\n\n", // only one trailing newline is trimmed
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(dir, "key.txt")
+			if err := os.WriteFile(p, []byte(val), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := readValue(&Options{FromFile: p})
+			if err == nil || !strings.Contains(err.Error(), "HTTP header value") {
+				t.Errorf("expected header-value error, got %v", err)
+			}
+			if err != nil && strings.Contains(err.Error(), "sk-abc") {
+				t.Errorf("error leaks the secret value: %v", err)
+			}
+		})
+	}
+}

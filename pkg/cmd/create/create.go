@@ -299,6 +299,9 @@ func runCreate(ctx context.Context, opts *Options, box *boxfile.Boxfile, boxDir,
 	if err != nil {
 		return err
 	}
+	if err := backend.ValidateInstanceNameFor(be, name); err != nil {
+		return err
+	}
 
 	// Reject monitoring on backends that provide no monitor transport (e.g.
 	// vfkit on macOS). Fail fast here rather than letting `abox start` die later

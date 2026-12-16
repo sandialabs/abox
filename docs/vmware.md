@@ -204,6 +204,7 @@ semantics and are marked `TODO(real-host)` in the code:
 | Disk format | qcow2 | vmdk (converted from qcow2) |
 | Guest monitoring | virtio-serial (Tetragon) | serial pipe bound to the monitor socket (`serial0`, guest `/dev/ttyS0`) |
 | Concurrency | limited by host resources | additionally capped at ~17 host-only vmnets |
+| Paused VMs | detected; `abox start` resumes, `abox stop` resumes then stops | not detected (`vmrun` reports no paused state); resume is unsupported |
 
 ## See Also
 

@@ -14,7 +14,7 @@ make build-helper       # Build setuid privilege helper
 make install            # Install abox to ~/.local/bin/
 make install-helper     # Install abox-helper to /usr/local/bin/ (sudo)
 make test               # Unit tests (go test -v -race)
-make test-e2e           # E2E tests (requires running system, 30m timeout)
+make test-e2e           # E2E tests (requires running system, 45m timeout)
 make test-e2e-short     # E2E tests with -short flag (5m timeout)
 make test-e2e-all       # E2E matrix across distributions
 make test-e2e-all-short # E2E matrix with -short flag
@@ -43,7 +43,7 @@ flowchart TB
         cmd["pkg/cmd/<br/>Commands: create, start, dns, ssh, etc."]
         subgraph internal["internal/"]
             config["config/<br/>Instance configuration & storage"]
-            libvirt["libvirt/<br/>virsh wrapper for networks, VMs, filters"]
+            virsh["virsh/<br/>virsh wrapper for networks, VMs, filters"]
             backend["backend/<br/>Pluggable VM backend interface"]
             dnsfilter["dnsfilter/<br/>DNS filtering service"]
             httpfilter["httpfilter/<br/>HTTP proxy filtering service"]

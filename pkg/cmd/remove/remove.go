@@ -2,6 +2,8 @@ package remove
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -93,7 +95,7 @@ func Run(ctx context.Context, opts *Options, name string) error {
 func (o *Options) out() io.Writer { return o.Factory.IO.Out }
 
 func runRemove(ctx context.Context, opts *Options, name string) error {
-	inst, paths, err := instance.LoadRequired(name)
+	inst, paths, err := instance.LoadAny(name)
 	if err != nil {
 		return err
 	}
@@ -111,6 +113,19 @@ func runRemove(ctx context.Context, opts *Options, name string) error {
 	be, err := opts.Factory.BackendFor(name)
 	if err != nil {
 		return fmt.Errorf("failed to get backend: %w", err)
+	}
+
+	// A pre-v0.11 VM lives under the old shared domain name, which v0.11's stop
+	// no longer manages: refuse (with the virsh shutdown command) rather than
+	// deleting the disk out from under a running QEMU.
+	if inst.IsPreV011() {
+		checker, ok := be.(backend.LegacyHaltChecker)
+		if !ok {
+			return fmt.Errorf("backend %q cannot verify that pre-v0.11 instance %q is stopped", be.Name(), name)
+		}
+		if err := checker.EnsureLegacyHalted(inst, paths); err != nil {
+			return err
+		}
 	}
 
 	// Confirm — In the doDown TUI path, Force is always true so this is never reached.
@@ -138,7 +153,21 @@ func runRemove(ctx context.Context, opts *Options, name string) error {
 	opts.Factory.ConfigureInteractiveHelperSignaling()
 
 	stopServices(w, opts, name, inst, paths)
-	cleanupBackendResources(ctx, w, opts, be, inst, name)
+	switch {
+	case inst.IsPreV011():
+		// Fatal, unlike the best-effort teardown below: a domain that could not
+		// be undefined (e.g. started since the earlier halt check) still uses
+		// the disk this command is about to delete.
+		if err := cleanupLegacyResources(w, be, inst, paths); err != nil {
+			return err
+		}
+	case inst.HasForeignNames():
+		// The recorded names derive from another uid: whatever exists under them
+		// is not ours to delete. Remove only this user's instance data.
+		fmt.Fprintf(w, "  Skipping host resources: bridge %s does not belong to the current user\n", inst.Bridge)
+	default:
+		cleanupBackendResources(ctx, w, opts, be, inst, name)
+	}
 
 	// Delete instance data (user config directory)
 	fmt.Fprintln(w, "  Deleting instance data...")
@@ -151,6 +180,9 @@ func runRemove(ctx context.Context, opts *Options, name string) error {
 
 	if !opts.Brief {
 		fmt.Fprintf(w, "\nInstance %q removed.\n", name)
+	}
+	if inst.IsPreV011() {
+		fmt.Fprint(w, legacyCleanupCommands(inst))
 	}
 
 	// Audit to syslog only - instance data already deleted
@@ -227,6 +259,55 @@ func cleanupBackendResources(ctx context.Context, w io.Writer, _ *Options, be ba
 			logging.Warn("failed to delete network", "error", err, "instance", name)
 		}
 	}
+}
+
+// cleanupLegacyResources tears down what can be proven to belong to a pre-v0.11
+// instance. Its domain is undefined only when the backend proves it uses this
+// instance's disk. Its network, nwfilter, and host firewall rules live under
+// names derived from the instance name alone — another user's same-named
+// instance would share them — and nothing about them proves ownership, so they
+// are never touched here; legacyCleanupCommands prints the manual cleanup.
+func cleanupLegacyResources(w io.Writer, be backend.Backend, inst *config.Instance, paths *config.Paths) error {
+	remover, ok := be.(backend.LegacyDomainRemover)
+	if !ok {
+		return fmt.Errorf("backend %q cannot remove pre-v0.11 instance %q's VM", be.Name(), inst.Name)
+	}
+	removed, err := remover.RemoveLegacyDomain(inst, paths)
+	if err != nil {
+		return fmt.Errorf("failed to delete VM %s; instance data was kept: %w", config.LegacyDomainName(inst.Name), err)
+	}
+	if removed {
+		fmt.Fprintf(w, "  Deleted VM %s\n", config.LegacyDomainName(inst.Name))
+	} else {
+		fmt.Fprintln(w, "  VM not found (or not this instance's), skipping...")
+	}
+	return nil
+}
+
+// legacyCleanupCommands returns the manual commands that remove a pre-v0.11
+// instance's leftover host objects. They are inert once the instance is gone —
+// v0.11 never creates bridges under the old names and allocation skips defined
+// subnets — so cleanup is optional housekeeping. The firewall chain names mirror
+// the privilege helper's derivation (internal/privilege, chainSpec.name): the
+// prefix plus the first 8 bytes of sha256(bridge) in hex.
+func legacyCleanupCommands(inst *config.Instance) string {
+	br := inst.Bridge
+	sum := sha256.Sum256([]byte(br))
+	h := hex.EncodeToString(sum[:8])
+	var b strings.Builder
+	fmt.Fprintf(&b, "\nIts network, nwfilter, and firewall rules use shared names, so they were left\n")
+	fmt.Fprintf(&b, "in place. If no other user has an instance named %q, remove them with:\n", inst.Name)
+	fmt.Fprintf(&b, "  virsh -c qemu:///system net-destroy %s\n", br)
+	fmt.Fprintf(&b, "  virsh -c qemu:///system net-undefine %s\n", br)
+	fmt.Fprintf(&b, "  virsh -c qemu:///system nwfilter-undefine %s\n", config.LegacyFilterName(inst.Name))
+	for _, ipt := range []string{"iptables", "ip6tables"} {
+		for _, c := range []struct{ parent, chain string }{{"INPUT", "ABOX-" + h}, {"FORWARD", "ABOXF-" + h}} {
+			fmt.Fprintf(&b, "  sudo %s -w -D %s -i %s -j %s\n", ipt, c.parent, br, c.chain)
+			fmt.Fprintf(&b, "  sudo %s -w -F %s && sudo %s -w -X %s\n", ipt, c.chain, ipt, c.chain)
+		}
+	}
+	fmt.Fprintf(&b, "  sudo iptables -t nat -S PREROUTING | grep -- '-i %s '   # delete each match with -D\n", br)
+	return b.String()
 }
 
 // deleteDiskDirectory removes the disk directory in the backend storage location.

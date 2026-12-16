@@ -73,7 +73,8 @@ func bounded(ctx context.Context, name string, probe func() backend.Diagnostic) 
 // case the bounding exists for.
 func (b *Backend) DiagnoseHost(ctx context.Context, knownInstances []string) []backend.Diagnostic {
 	libvirtd := bounded(ctx, diagNameLibvirtd, diagnoseLibvirtd)
-	diags := []backend.Diagnostic{libvirtd, diagnoseLibvirtGroup(), diagnoseKVM()}
+	group := diagnoseLibvirtGroup(privilege.InLibvirtGroup(), libvirtd.Severity == backend.DiagOK)
+	diags := []backend.Diagnostic{libvirtd, group, probeKVM()}
 
 	if libvirtd.Severity == backend.DiagFail {
 		// Both listings are known to fail: orphanDiagnostic's own
@@ -110,11 +111,22 @@ func diagnoseLibvirtd() backend.Diagnostic {
 }
 
 // diagnoseLibvirtGroup reports whether the user can talk to qemu:///system
-// without escalation.
-func diagnoseLibvirtGroup() backend.Diagnostic {
+// without escalation. Membership of a group literally named "libvirt" is the
+// common way, but not the only one: polkit rules, root, or the older "libvirtd"
+// group name also work. So when the libvirtd probe — which already connects to
+// qemu:///system as this user — succeeded, missing membership is only a
+// warning; it is a failure only when the connection itself is also failing.
+// Pure for testability.
+func diagnoseLibvirtGroup(inGroup, libvirtdReachable bool) backend.Diagnostic {
 	d := backend.Diagnostic{Name: diagNameLibvirtGroup}
-	if privilege.InLibvirtGroup() {
+	if inGroup {
 		d.Severity = backend.DiagOK
+		return d
+	}
+	if libvirtdReachable {
+		d.Severity = backend.DiagWarn
+		d.Details = "current user is not in the 'libvirt' group, but qemu:///system is reachable (polkit or another group grants access)"
+		d.Hint = "no action needed if instances start; otherwise run `sudo usermod -aG libvirt $USER` and log in again"
 		return d
 	}
 	d.Severity = backend.DiagFail
@@ -123,22 +135,35 @@ func diagnoseLibvirtGroup() backend.Diagnostic {
 	return d
 }
 
-// diagnoseKVM reports whether hardware virtualization is usable.
-func diagnoseKVM() backend.Diagnostic {
+// kvmDevice is the KVM device node probed by doctor.
+const kvmDevice = "/dev/kvm"
+
+// probeKVM stats and access-checks /dev/kvm for gradeKVM.
+func probeKVM() backend.Diagnostic {
+	_, statErr := os.Stat(kvmDevice)
+	exists := statErr == nil
+	userAccessible := exists && unix.Access(kvmDevice, unix.R_OK|unix.W_OK) == nil
+	return gradeKVM(exists, userAccessible)
+}
+
+// gradeKVM reports whether hardware virtualization is usable. abox always runs
+// guests through qemu:///system, where libvirtd opens /dev/kvm as its own qemu
+// user, so only a missing device blocks VM startup. Whether the invoking user
+// can open the node is informational: missing kvm-group membership does break
+// the Tetragon monitor socket, but the monitor diagnostic grades that itself
+// (naming the socket's owning group). Pure for testability.
+func gradeKVM(exists, userAccessible bool) backend.Diagnostic {
 	d := backend.Diagnostic{Name: diagNameKVM}
-	if _, err := os.Stat("/dev/kvm"); err != nil {
+	if !exists {
 		d.Severity = backend.DiagFail
-		d.Details = "/dev/kvm does not exist"
+		d.Details = kvmDevice + " does not exist"
 		d.Hint = "enable virtualization in BIOS/firmware and load the kvm module (`modprobe kvm_intel` / `kvm_amd`)"
 		return d
 	}
-	if err := unix.Access("/dev/kvm", unix.R_OK|unix.W_OK); err != nil {
-		d.Severity = backend.DiagFail
-		d.Details = "/dev/kvm exists but is not read/writable by this user"
-		d.Hint = "check its group with `ls -l /dev/kvm` and join it (usually `sudo usermod -aG kvm $USER`)"
-		return d
-	}
 	d.Severity = backend.DiagOK
+	if !userAccessible {
+		d.Details = "present; opened by libvirt's qemu user (not accessible to you, which qemu:///system does not need)"
+	}
 	return d
 }
 
@@ -306,23 +331,78 @@ func diagnoseMonitor(inst *config.Instance, vmRunning bool) backend.Diagnostic {
 		return d
 	}
 
-	if status.EventsLogged == 0 {
-		// Zero events with a healthy daemon usually means the virtio-serial
-		// socket is group-owned by a QEMU group the user is not in — the same
-		// condition `abox start` warns about via CheckSocketGroupAccess (which
-		// falls back to the numeric GID when the group name is unresolvable).
-		if access, err := privilege.CheckSocketGroupAccess(paths.MonitorSocket); err == nil && !access.IsMember {
-			d.Severity = backend.DiagFail
-			d.Details = fmt.Sprintf("no events logged; %s is owned by group %q which this user is not in", paths.MonitorSocket, access.Group)
-			d.Hint = fmt.Sprintf("run `sudo usermod -aG %s $USER`, log in again, then 'abox stop %s && abox start %s'", access.Group, inst.Name, inst.Name)
-			return d
-		}
-		d.Severity = backend.DiagWarn
-		d.Details = "daemon healthy but no events logged yet (VM may be freshly booted)"
-		return d
+	// The virtio-serial socket's group ownership explains the documented silent
+	// failure (socket owned by a QEMU group the user is not in). A failed probe
+	// leaves access nil: the grader then just can't offer the usermod hint.
+	var access *privilege.SocketGroupAccess
+	if a, err := privilege.CheckSocketGroupAccess(paths.MonitorSocket); err == nil {
+		access = &a
+	}
+	return monitorStatusDiagnostic(inst.Name, paths, status, access)
+}
+
+// monitorStatusDiagnostic grades a monitor daemon's Status reply. The daemon's
+// own connection state (monitor.ConnectionState) is authoritative: a daemon that
+// is not connected to the virtio-serial socket captures nothing, no matter how
+// many events it logged before it disconnected. Only when the daemon predates
+// the connected field does the grader fall back to the event count. access is
+// the socket's group ownership, or nil when it could not be determined. Pure for
+// testability.
+func monitorStatusDiagnostic(name string, paths *config.Paths, status *rpc.MonitorStatus, access *privilege.SocketGroupAccess) backend.Diagnostic {
+	d := backend.Diagnostic{Name: diagNameMonitor}
+	notMember := access != nil && !access.IsMember
+	groupHint := func() string {
+		return fmt.Sprintf("run `sudo usermod -aG %s $USER`, log in again, then 'abox stop %s && abox start %s'", access.Group, name, name)
 	}
 
-	d.Severity = backend.DiagOK
-	d.Details = fmt.Sprintf("%d events logged", status.EventsLogged)
+	switch monitor.ConnectionState(status) {
+	case monitor.ConnDisconnected:
+		d.Severity = backend.DiagFail
+		d.Details = "daemon is running but NOT connected to the virtio-serial socket; no events are being captured"
+		if e := status.GetLastConnectError(); e != "" {
+			d.Details += " (last error: " + e + ")"
+		}
+		if notMember {
+			d.Details += fmt.Sprintf("; %s is owned by group %q which this user is not in", paths.MonitorSocket, access.Group)
+			d.Hint = groupHint()
+		} else {
+			d.Hint = "check 'abox monitor logs " + name + " --service' (" + paths.MonitorServiceLog + ")"
+		}
+		return d
+
+	case monitor.ConnConnected:
+		if status.GetEventsLogged() == 0 {
+			d.Severity = backend.DiagWarn
+			d.Details = "connected to the VM but no events logged yet (VM may be freshly booted)"
+			d.Hint = "if this persists, check 'sudo systemctl status tetragon abox-monitor' inside the VM"
+			return d
+		}
+		d.Severity = backend.DiagOK
+		d.Details = fmt.Sprintf("connected; %d events logged", status.GetEventsLogged())
+		return d
+
+	case monitor.ConnUnknown:
+		// Daemon predates the connected field: grade on the event count, as
+		// before. Zero events with the socket owned by a foreign group is the
+		// documented silent failure.
+		if status.GetEventsLogged() == 0 {
+			if notMember {
+				d.Severity = backend.DiagFail
+				d.Details = fmt.Sprintf("no events logged; %s is owned by group %q which this user is not in", paths.MonitorSocket, access.Group)
+				d.Hint = groupHint()
+				return d
+			}
+			d.Severity = backend.DiagWarn
+			d.Details = "no events logged yet, and the daemon predates connection reporting"
+			d.Hint = "restart the instance to upgrade the monitor daemon: 'abox stop " + name + " && abox start " + name + "'"
+			return d
+		}
+		d.Severity = backend.DiagOK
+		d.Details = fmt.Sprintf("%d events logged (connection state unknown: daemon predates this abox version)", status.GetEventsLogged())
+		return d
+	}
+	// Unreachable: ConnectionState is exhaustive. Fail closed regardless.
+	d.Severity = backend.DiagFail
+	d.Details = "unrecognized monitor connection state"
 	return d
 }

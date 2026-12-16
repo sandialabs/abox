@@ -863,7 +863,7 @@ func TestValidateGuestPort(t *testing.T) {
 
 func TestResolveRulesValidation(t *testing.T) {
 	t.Run("valid request", func(t *testing.T) {
-		req := &rpc.EgressReq{Bridge: "abox-dev", DnsPort: 34711, HttpPort: 45123, GuestDnsPort: 53, Gateway: testGateway}
+		req := &rpc.EgressReq{Bridge: testBridge, DnsPort: 34711, HttpPort: 45123, GuestDnsPort: 53, Gateway: testGateway}
 		r, err := resolveRules(req, false)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -874,14 +874,14 @@ func TestResolveRulesValidation(t *testing.T) {
 	})
 
 	t.Run("bogus guest_dns_port rejected", func(t *testing.T) {
-		req := &rpc.EgressReq{Bridge: "abox-dev", DnsPort: 34711, HttpPort: 45123, GuestDnsPort: 70000, Gateway: testGateway}
+		req := &rpc.EgressReq{Bridge: testBridge, DnsPort: 34711, HttpPort: 45123, GuestDnsPort: 70000, Gateway: testGateway}
 		if _, err := resolveRules(req, false); err == nil {
 			t.Fatal("expected error for out-of-range guest_dns_port")
 		}
 	})
 
 	t.Run("sub-5353 filter port rejected", func(t *testing.T) {
-		req := &rpc.EgressReq{Bridge: "abox-dev", DnsPort: 53, HttpPort: 45123, GuestDnsPort: 53, Gateway: testGateway}
+		req := &rpc.EgressReq{Bridge: testBridge, DnsPort: 53, HttpPort: 45123, GuestDnsPort: 53, Gateway: testGateway}
 		if _, err := resolveRules(req, false); err == nil {
 			t.Fatal("expected error for filter port below 5353")
 		}
@@ -890,14 +890,14 @@ func TestResolveRulesValidation(t *testing.T) {
 	// The gateway is required on Apply (dest-IP pin): a missing or non-IPv4
 	// gateway must fail rather than install an under-scoped accept.
 	t.Run("missing gateway rejected on apply", func(t *testing.T) {
-		req := &rpc.EgressReq{Bridge: "abox-dev", DnsPort: 34711, HttpPort: 45123, GuestDnsPort: 53}
+		req := &rpc.EgressReq{Bridge: testBridge, DnsPort: 34711, HttpPort: 45123, GuestDnsPort: 53}
 		if _, err := resolveRules(req, false); err == nil {
 			t.Fatal("expected error for missing gateway")
 		}
 	})
 
 	t.Run("non-ipv4 gateway rejected on apply", func(t *testing.T) {
-		req := &rpc.EgressReq{Bridge: "abox-dev", DnsPort: 34711, HttpPort: 45123, GuestDnsPort: 53, Gateway: "not-an-ip"}
+		req := &rpc.EgressReq{Bridge: testBridge, DnsPort: 34711, HttpPort: 45123, GuestDnsPort: 53, Gateway: "not-an-ip"}
 		if _, err := resolveRules(req, false); err == nil {
 			t.Fatal("expected error for non-IPv4 gateway")
 		}
@@ -906,7 +906,7 @@ func TestResolveRulesValidation(t *testing.T) {
 	// Lenient teardown drops out-of-range ports instead of guessing a default, so
 	// a never-started instance does not orphan a non-standard guest DNS redirect.
 	t.Run("lenient drops out-of-range guest_dns_port to empty", func(t *testing.T) {
-		req := &rpc.EgressReq{Bridge: "abox-dev", DnsPort: 0, HttpPort: 0, GuestDnsPort: 0}
+		req := &rpc.EgressReq{Bridge: testBridge, DnsPort: 0, HttpPort: 0, GuestDnsPort: 0}
 		r, err := resolveRules(req, true)
 		if err != nil {
 			t.Fatalf("lenient resolveRules should not fail: %v", err)
@@ -1007,19 +1007,21 @@ func TestServerOwnership_ForeignBridgeRefused(t *testing.T) {
 func TestServerOwnership_LegacyBridgePolicy(t *testing.T) {
 	f := installFakeIptables(t)
 	s := &EgressServer{}
+	// A pre-v0.11 name-only bridge: any user can derive it, so its ownership is
+	// unverifiable and every operation on it is refused.
 	legacy := &rpc.EgressReq{Bridge: "abox-" + testInstance, Instance: testInstance,
 		DnsPort: 34711, HttpPort: 45123, GuestDnsPort: 53, Gateway: testGateway}
 
 	if _, err := s.Apply(context.Background(), legacy); err == nil {
 		t.Error("Apply on a legacy-named bridge must be refused")
 	}
+	if _, err := s.Remove(context.Background(), legacy); err == nil {
+		t.Error("Remove on a legacy-named bridge must be refused")
+	}
+	if _, err := s.Verify(context.Background(), legacy); err == nil {
+		t.Error("Verify on a legacy-named bridge must be refused")
+	}
 	if len(f.runCalls) != 0 {
-		t.Errorf("refused Apply must not run iptables; issued: %v", f.runCalls)
-	}
-	if _, err := s.Remove(context.Background(), legacy); err != nil {
-		t.Errorf("Remove on a legacy-named bridge must stay allowed: %v", err)
-	}
-	if _, err := s.Verify(context.Background(), legacy); err != nil {
-		t.Errorf("Verify on a legacy-named bridge must stay allowed: %v", err)
+		t.Errorf("refused requests must not run iptables; issued: %v", f.runCalls)
 	}
 }

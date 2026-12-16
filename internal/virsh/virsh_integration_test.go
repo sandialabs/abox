@@ -517,28 +517,3 @@ func TestListNetworkSubnets_FailOpen(t *testing.T) {
 		t.Errorf("ListNetworkSubnets() on error = %v, want nil (fail-open)", got)
 	}
 }
-
-// TestUndefineDomain_KeepsStorage: UndefineDomain must issue a plain undefine —
-// never --remove-all-storage — because the name upgrade renames a domain whose
-// disk the next start reuses.
-func TestUndefineDomain_KeepsStorage(t *testing.T) {
-	var gotArgs []string
-	mock := &MockCommander{
-		RunFunc: func(name string, args ...string) (string, error) {
-			gotArgs = args
-			return "", nil
-		},
-	}
-	prev := SetCommander(mock)
-	defer SetCommander(prev)
-
-	if err := UndefineDomain("abox-dev"); err != nil {
-		t.Fatalf("UndefineDomain: %v", err)
-	}
-	if !slices.Contains(gotArgs, "undefine") || !slices.Contains(gotArgs, "abox-dev") {
-		t.Errorf("UndefineDomain args = %v, want undefine abox-dev", gotArgs)
-	}
-	if slices.Contains(gotArgs, "--remove-all-storage") {
-		t.Errorf("UndefineDomain must not remove storage; args = %v", gotArgs)
-	}
-}

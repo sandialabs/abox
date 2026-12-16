@@ -475,8 +475,7 @@ func (m *EgressController) VerifyEnforced(ctx context.Context, inst *config.Inst
 
 // StorageEnforcerCall records one EnsureStorageRoot call.
 type StorageEnforcerCall struct {
-	Path    string
-	Regroup bool
+	Path string
 }
 
 // StorageEnforcer is a test double for backend.StorageEnforcer that records
@@ -488,7 +487,7 @@ type StorageEnforcer struct {
 	Err   error
 }
 
-func (e *StorageEnforcer) EnsureStorageRoot(_ context.Context, path string, regroup bool) error {
-	e.Calls = append(e.Calls, StorageEnforcerCall{Path: path, Regroup: regroup})
+func (e *StorageEnforcer) EnsureStorageRoot(_ context.Context, path string) error {
+	e.Calls = append(e.Calls, StorageEnforcerCall{Path: path})
 	return e.Err
 }

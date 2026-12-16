@@ -103,7 +103,7 @@ The archive includes:
 
 func runExport(ctx context.Context, opts *Options, name, outputPath string) error {
 	// Load instance configuration
-	inst, paths, err := instance.LoadRequired(name)
+	inst, paths, err := instance.LoadAny(name)
 	if err != nil {
 		return err
 	}
@@ -121,8 +121,11 @@ func runExport(ctx context.Context, opts *Options, name, outputPath string) erro
 	}
 
 	// Check VM is stopped (a paused VM still holds the disk open and dirty)
-	if err := instance.EnsureStopped(be.VM(), name); err != nil {
+	if err := ensureExportable(be, inst, paths); err != nil {
 		return err
+	}
+	if inst.IsPreV011() {
+		fmt.Fprint(opts.Factory.IO.ErrOut, legacyExportNote(name))
 	}
 
 	// Determine output path
@@ -451,4 +454,29 @@ func formatSize(bytes int64) string {
 	default:
 		return fmt.Sprintf("%d bytes", bytes)
 	}
+}
+
+// ensureExportable refuses to read the disk unless the VM is halted. A pre-v0.11
+// instance's domain lives under the old shared name, which the backend's
+// VMManager no longer resolves, so its halt check goes through the backend's
+// LegacyHaltChecker capability instead.
+func ensureExportable(be backend.Backend, inst *config.Instance, paths *config.Paths) error {
+	if !inst.IsPreV011() {
+		return instance.EnsureStopped(be.VM(), inst.Name)
+	}
+	checker, ok := be.(backend.LegacyHaltChecker)
+	if !ok {
+		return fmt.Errorf("backend %q cannot verify that pre-v0.11 instance %q is stopped", be.Name(), inst.Name)
+	}
+	return checker.EnsureLegacyHalted(inst, paths)
+}
+
+// legacyExportNote explains what a pre-v0.11 export does not carry over.
+func legacyExportNote(name string) string {
+	return fmt.Sprintf(`Note: exporting pre-v0.11 instance %[1]q for re-import.
+  - libvirt snapshots are not exported. To keep a snapshot's state, revert to it
+    first: virsh -c qemu:///system snapshot-revert abox-%[1]s <snapshot>
+  - import does not restore settings (DNS/HTTP filter options, monitor, mounts,
+    forwards). Review them with `+"`abox config view %[1]s`"+` and re-apply after import.
+`, name)
 }

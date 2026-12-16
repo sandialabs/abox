@@ -86,10 +86,11 @@ func TestApplyFiltered_DefinesBeforeApply(t *testing.T) {
 	}
 }
 
-// TestApplyFiltered_RollsBackOnApplyError verifies that when Apply fails after a
-// successful Define, ApplyFiltered rolls back via Remove and surfaces the
-// original Apply error — never leaving a defined-but-unapplied policy behind.
-func TestApplyFiltered_RollsBackOnApplyError(t *testing.T) {
+// TestApplyFiltered_NoRollbackOnApplyError verifies that a failed Apply does NOT
+// remove the egress policy: ApplyFiltered only runs against an already-active VM,
+// so the rules in force are what keep it filtered, and removing them would fail
+// open. The original Apply error is surfaced.
+func TestApplyFiltered_NoRollbackOnApplyError(t *testing.T) {
 	applyErr := errors.New("boom: apply failed")
 	var removeCalled bool
 	ec := &mock.EgressController{
@@ -106,7 +107,51 @@ func TestApplyFiltered_RollsBackOnApplyError(t *testing.T) {
 	if !errors.Is(err, applyErr) {
 		t.Errorf("expected the original Apply error to be surfaced, got: %v", err)
 	}
-	if !removeCalled {
-		t.Error("expected rollback via EgressController.Remove after Apply failed")
+	if removeCalled {
+		t.Error("Remove must not be called on an active VM: it would flush working enforcement")
+	}
+}
+
+// TestApplyFiltered_StateGate verifies ApplyFiltered accepts running and paused
+// VMs (start re-asserts enforcement before resuming a paused guest) and refuses
+// every other state without touching egress.
+func TestApplyFiltered_StateGate(t *testing.T) {
+	tests := []struct {
+		state   backend.VMState
+		running bool
+		wantErr bool
+	}{
+		{backend.VMStateRunning, true, false},
+		{backend.VMStatePaused, false, false},
+		{backend.VMStateStopped, false, true},
+		{backend.VMStateShutdown, false, true},
+		{backend.VMStateUnknown, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(string(tt.state), func(t *testing.T) {
+			var defined bool
+			ec := &mock.EgressController{
+				DefineFunc: func(context.Context, *config.Instance, backend.EgressPolicy) error {
+					defined = true
+					return nil
+				},
+				ApplyFunc: func(context.Context, *config.Instance) error { return nil },
+			}
+			saved := saveRunningInstance(t, "dev", ec)
+			be := saved.(*mock.Backend)
+			be.VMFunc = func() backend.VMManager {
+				return &mock.VMManager{
+					StateFunc:     func(string) backend.VMState { return tt.state },
+					IsRunningFunc: func(string) bool { return tt.running },
+				}
+			}
+			err := ApplyFiltered(io.Discard, "dev", be, true)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ApplyFiltered() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if defined == tt.wantErr {
+				t.Errorf("Define called = %v, want %v", defined, !tt.wantErr)
+			}
+		})
 	}
 }

@@ -63,15 +63,10 @@ func TestForward(t *testing.T) {
 
 	t.Run("connectivity", func(t *testing.T) {
 		env, inst := env.sub(t), inst.sub(t)
-		// Start a simple HTTP server in the VM
-		// Use Python's http.server module which is available by default
-		sshResult := inst.ssh("bash", "-c", "nohup python3 -m http.server 8000 > /dev/null 2>&1 &")
-		if !sshResult.Success() {
-			t.Logf("Warning: Failed to start HTTP server: %v", sshResult.Stderr)
-		}
-
-		// Give the server time to start
-		time.Sleep(2 * time.Second)
+		// Start a simple HTTP server in the VM (python3 is absent on some
+		// minimal images, e.g. almalinux-8).
+		inst.startGuestHTTPServer(8000)
+		defer inst.ssh("pkill", "-f", "http.server")
 
 		// Add a forward for the HTTP server
 		result := env.mustRun("forward", "add", inst.name, "18000:8000")
@@ -82,24 +77,16 @@ func TestForward(t *testing.T) {
 		// Clean up forward at the end
 		defer env.run("forward", "remove", inst.name, "18000")
 
-		// Try to connect from the host
-		time.Sleep(1 * time.Second) // Give the tunnel time to establish
-
-		client := &http.Client{Timeout: 5 * time.Second}
-		resp, err := client.Get("http://localhost:18000/")
+		// Retry while the guest server and the tunnel come up.
+		resp, err := httpGetWithRetry("http://localhost:18000/", 20*time.Second)
 		if err != nil {
-			t.Logf("HTTP request failed (may be expected if python server not running): %v", err)
-			// Don't fail - the server might not have started
-			return
+			t.Fatalf("HTTP request through forward failed: %v", err)
 		}
 		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("Expected HTTP 200, got %d", resp.StatusCode)
 		}
-
-		// Stop the server
-		inst.ssh("pkill", "-f", "http.server")
 	})
 
 	t.Run("duplicate-port", func(t *testing.T) {
@@ -280,21 +267,46 @@ func TestForwardReconcileOnStart(t *testing.T) {
 
 	// The forward must actually work: start an HTTP server in the guest and
 	// fetch through the tunnel from the host.
-	sshResult := inst.ssh("bash", "-c", "nohup python3 -m http.server 8000 > /dev/null 2>&1 &")
-	if !sshResult.Success() {
-		t.Logf("Warning: Failed to start HTTP server: %v", sshResult.Stderr)
-	}
-	time.Sleep(2 * time.Second)
+	// Failures here are fatal: a reconcile that records a live PID but leaves
+	// a dead forward must not pass silently.
+	inst.startGuestHTTPServer(8000)
 	defer inst.ssh("pkill", "-f", "http.server")
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get("http://localhost:18090/")
+	resp, err := httpGetWithRetry("http://localhost:18090/", 20*time.Second)
 	if err != nil {
-		t.Logf("HTTP request failed (may be expected if python server not running): %v", err)
-		return
+		t.Fatalf("HTTP request through the re-established forward failed: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("Expected HTTP 200 through re-established forward, got %d", resp.StatusCode)
+	}
+}
+
+// startGuestHTTPServer starts python3's http.server on port in the guest,
+// skipping the test when the image has no python3. The command is one string:
+// ssh joins argv and the remote login shell re-parses it, so a split
+// `bash -c ...` would run a bare `nohup` and never start the server.
+func (ti *testInstance) startGuestHTTPServer(port int) {
+	ti.t.Helper()
+	if !ti.guestHasCommand("python3") {
+		ti.t.Skip("python3 not available in guest (needed for the HTTP server)")
+	}
+	cmd := fmt.Sprintf("nohup python3 -m http.server %d >/dev/null 2>&1 &", port)
+	if r := ti.ssh(cmd); !r.Success() {
+		ti.t.Fatalf("failed to start guest HTTP server: %s", r.Stderr)
+	}
+}
+
+// httpGetWithRetry GETs url once a second until it succeeds or timeout elapses,
+// returning the last result.
+func httpGetWithRetry(url string, timeout time.Duration) (*http.Response, error) {
+	client := &http.Client{Timeout: 5 * time.Second}
+	deadline := time.Now().Add(timeout)
+	for {
+		resp, err := client.Get(url)
+		if err == nil || time.Now().After(deadline) {
+			return resp, err
+		}
+		time.Sleep(time.Second)
 	}
 }

@@ -31,25 +31,12 @@ func TestBridgeDerivationsMatchConfig(t *testing.T) {
 			t.Errorf("ownedBridgeName(%d, %q) = %q, config.GenerateBridgeName = %q", c.uid, c.name, got, want)
 		}
 	}
-	for _, name := range []string{"dev", "myinstance", "verylonginstancename"} {
-		if got, want := legacyBridgeName(name), config.LegacyBridgeName(name); got != want {
-			t.Errorf("legacyBridgeName(%q) = %q, config.LegacyBridgeName = %q", name, got, want)
-		}
-	}
 }
 
-// TestBridgeNamespacesDisjoint pins the security property that no legacy
-// derivation can ever name a per-user bridge: legacy-leniency teardown
-// authorization must not be reachable for another user's current bridge via an
-// offline search for a colliding legacy name.
-func TestBridgeNamespacesDisjoint(t *testing.T) {
+// TestOwnedBridgeShape pins the per-user bridge shape ValidateBridgeName expects.
+func TestOwnedBridgeShape(t *testing.T) {
 	if got := ownedBridgeName(1000, "dev"); !strings.HasPrefix(got, "abx-") || len(got) != 15 {
 		t.Errorf("ownedBridgeName = %q, want \"abx-\" prefix and 15 chars", got)
-	}
-	for _, name := range []string{"dev", "verylonginstancename"} {
-		if legacy := legacyBridgeName(name); strings.HasPrefix(legacy, "abx-") {
-			t.Errorf("legacyBridgeName(%q) = %q collides with the per-user namespace", name, legacy)
-		}
 	}
 }
 
@@ -69,11 +56,12 @@ func TestAuthorizeBridge(t *testing.T) {
 		{"another uid's bridge", &rpc.EgressReq{Bridge: ownedBridgeName(2000, "dev"), Instance: "dev"}, egressApply, "not derivable"},
 		{"another uid's bridge remove", &rpc.EgressReq{Bridge: ownedBridgeName(2000, "dev"), Instance: "dev"}, egressRemove, "not derivable"},
 		{"bridge for a different instance", &rpc.EgressReq{Bridge: ownedBridgeName(uid, "other"), Instance: "dev"}, egressApply, "not derivable"},
-		{"legacy bridge apply refused", &rpc.EgressReq{Bridge: "abox-dev", Instance: "dev"}, egressApply, "legacy shared-name scheme"},
-		{"legacy bridge remove allowed", &rpc.EgressReq{Bridge: "abox-dev", Instance: "dev"}, egressRemove, ""},
-		{"legacy bridge verify allowed", &rpc.EgressReq{Bridge: "abox-dev", Instance: "dev"}, egressVerify, ""},
-		{"legacy hashed bridge remove allowed", &rpc.EgressReq{Bridge: legacyBridgeName("verylonginstancename"), Instance: "verylonginstancename"}, egressRemove, ""},
-		{"legacy bridge wrong instance", &rpc.EgressReq{Bridge: "abox-dev", Instance: "other"}, egressRemove, "not derivable"},
+		// Pre-v0.11 name-only bridges: ownership unverifiable, so refused for
+		// every operation (any user can derive them).
+		{"legacy bridge apply refused", &rpc.EgressReq{Bridge: "abox-dev", Instance: "dev"}, egressApply, "not derivable"},
+		{"legacy bridge remove refused", &rpc.EgressReq{Bridge: "abox-dev", Instance: "dev"}, egressRemove, "not derivable"},
+		{"legacy bridge verify refused", &rpc.EgressReq{Bridge: "abox-dev", Instance: "dev"}, egressVerify, "not derivable"},
+		{"legacy hashed bridge remove refused", &rpc.EgressReq{Bridge: config.LegacyBridgeName("verylonginstancename"), Instance: "verylonginstancename"}, egressRemove, "not derivable"},
 		{"vmnet apply allowed", &rpc.EgressReq{Bridge: "vmnet7", Instance: "dev"}, egressApply, ""},
 		{"vmnet remove allowed", &rpc.EgressReq{Bridge: "vmnet7", Instance: "dev"}, egressRemove, ""},
 		{"empty instance refused", &rpc.EgressReq{Bridge: owned}, egressApply, "no instance name"},

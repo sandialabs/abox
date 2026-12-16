@@ -56,17 +56,23 @@ Equivalent to running 'abox stop' followed by 'abox start'. Use after
 	return cmd
 }
 
+// Seams so tests can exercise restart's sequencing without a real backend.
+var (
+	stopRunFn  = stop.Run
+	startRunFn = start.Run
+)
+
 func runRestart(ctx context.Context, opts *Options, name string) error {
 	factory.Ensure(&opts.Factory)
 	w := opts.Factory.IO.Out
 
 	fmt.Fprintf(w, "Restarting instance %q...\n", name)
 
-	if err := stop.Run(ctx, &stop.Options{Factory: opts.Factory, Force: opts.Force, Brief: true}, name); err != nil {
+	if err := stopRunFn(ctx, &stop.Options{Factory: opts.Factory, Force: opts.Force, Brief: true}, name); err != nil {
 		return fmt.Errorf("failed to stop instance: %w", err)
 	}
 
-	if err := start.Run(ctx, &start.Options{Factory: opts.Factory, Brief: true}, name); err != nil {
+	if err := startRunFn(ctx, &start.Options{Factory: opts.Factory, Brief: true}, name); err != nil {
 		return fmt.Errorf("failed to start instance: %w", err)
 	}
 
