@@ -105,6 +105,64 @@ func (f *Factory) SetNonInteractivePrivilegeFromTTY() {
 	}
 }
 
+// NonInteractivePrivilege reports whether interactive sudo/pkexec escalation is
+// currently disabled for this factory.
+func (f *Factory) NonInteractivePrivilege() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.noInteractivePrivilege
+}
+
+// PushNonInteractivePrivilege sets the non-interactive flag for a scoped
+// operation and returns a func that restores the previous value. Use it (with
+// defer) instead of SetNonInteractivePrivilege when the Factory is shared with
+// later operations — e.g. restart runs stop then start on one Factory, and a
+// sticky flag from stop would make start unable to prompt for privilege.
+//
+// Pushes must be strictly nested (push, defer restore) and sequential on a
+// given Factory: concurrent pushes from multiple goroutines can clobber each
+// other's restore value. All current callers run instances one at a time.
+func (f *Factory) PushNonInteractivePrivilege(v bool) (restore func()) {
+	f.mu.Lock()
+	prev := f.noInteractivePrivilege
+	f.noInteractivePrivilege = v
+	f.mu.Unlock()
+	return func() { f.SetNonInteractivePrivilege(prev) }
+}
+
+// PushNonInteractivePrivilegeFromTTY is the scoped form of
+// SetNonInteractivePrivilegeFromTTY: on a non-TTY it disables interactive
+// escalation; on a TTY it leaves the current value unchanged. The returned func
+// restores the previous value either way.
+func (f *Factory) PushNonInteractivePrivilegeFromTTY() (restore func()) {
+	if f.IO.IsTerminal() {
+		return f.PushNonInteractivePrivilege(f.NonInteractivePrivilege())
+	}
+	return f.PushNonInteractivePrivilege(true)
+}
+
+// PreauthorizeEgress acquires the privileged helper up front for an instance
+// whose teardown will need it, so any sudo/pkexec prompt happens at a
+// predictable point (before a long graceful shutdown, or before a TUI takes
+// over the terminal) instead of mid-operation. It is a no-op when there is no
+// terminal, when interactive escalation is disabled, or when the instance's
+// backend has no egress controller. Non-interactive paths (setuid helper,
+// root, external helper, already-running helper) succeed without prompting.
+func (f *Factory) PreauthorizeEgress(name string) error {
+	if !f.IO.IsTerminal() || f.NonInteractivePrivilege() {
+		return nil
+	}
+	be, err := f.BackendFor(name)
+	if err != nil {
+		return err
+	}
+	if be == nil || be.EgressController() == nil {
+		return nil
+	}
+	_, err = f.EgressClientFor(name)
+	return err
+}
+
 // httpClient wraps HTTP filter client connection
 type httpClient struct {
 	conn   *grpc.ClientConn
@@ -600,19 +658,6 @@ func (f *Factory) PfClientFor(name string) (rpc.PfClient, error) {
 		return nil, errors.New("privilege helper connection unavailable for pf client")
 	}
 	return rpc.NewPfClientWithToken(f.privilegeHelper.conn, f.privilegeHelper.token), nil
-}
-
-// StorageEnforcerFor returns a privileged storage enforcer for provisioning the
-// caller's per-user disk storage root, routing helper logs to the named
-// instance. It reuses the SAME Egress helper client as the disk manager's
-// injected provider (the storage-root step shares the single privilege helper);
-// `abox migrate` uses it to provision + regroup the root after relocating files.
-func (f *Factory) StorageEnforcerFor(name string) (backend.StorageEnforcer, error) {
-	c, err := f.EgressClientFor(name)
-	if err != nil {
-		return nil, err
-	}
-	return firewall.NewStorageEnforcer(c), nil
 }
 
 // Close closes all cached clients and should be called on shutdown.

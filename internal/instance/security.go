@@ -9,15 +9,23 @@ import (
 	"github.com/sandialabs/abox/internal/logging"
 )
 
-// ApplyFiltered applies the network filter to a running instance,
+// ApplyFiltered (re)applies the network filter to an active instance,
 // writing progress to w. This restricts the VM to only DNS and HTTP
 // proxy traffic. When brief is true, the final summary is suppressed.
+//
+// The VM must be running or paused. Paused is accepted so `abox start` can
+// re-assert enforcement BEFORE resuming a paused guest (the host-side rules and
+// the nwfilter binding do not need guest execution), rather than letting the
+// guest run while enforcement is being restored.
 func ApplyFiltered(w io.Writer, name string, be backend.Backend, brief bool) error {
 	logging.Debug("applying network filter", "instance", name)
 
-	inst, _, err := LoadRunning(name, be.VM())
+	inst, _, err := LoadRequired(name)
 	if err != nil {
 		return err
+	}
+	if state := backend.EffectiveState(be.VM(), name); state != backend.VMStateRunning && state != backend.VMStatePaused {
+		return fmt.Errorf("instance %q is not running (state: %s)", name, state)
 	}
 
 	ec := be.EgressController()
@@ -46,8 +54,11 @@ func ApplyFiltered(w io.Writer, name string, be backend.Backend, brief bool) err
 	fmt.Fprintln(w, "  Applying network filter...")
 	logging.Debug("applying egress policy", "instance", name)
 	if err := ec.Apply(ctx, inst); err != nil {
-		// Roll back: remove the policy we just defined
-		_ = ec.Remove(ctx, inst)
+		// Deliberately NO rollback (ec.Remove): the VM is already active, and the
+		// rules Define just (re)asserted — or that were already in force from
+		// this boot — are what keeps it filtered. Removing them on a failed
+		// Apply would flush working host enforcement and fail OPEN. The caller
+		// decides whether to stop the VM.
 		return fmt.Errorf("failed to apply egress policy: %w", err)
 	}
 

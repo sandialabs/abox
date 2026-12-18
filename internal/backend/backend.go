@@ -518,15 +518,22 @@ type EgressProviderSetter interface {
 	SetEgressProvider(EgressEnforcerProvider)
 }
 
-// ResourceNameUpgrader is an optional backend capability: moving an instance
-// created under the legacy shared naming scheme (host-global object names derived
-// from the instance name alone) to the current per-user scheme, so two users'
-// same-named instances stop colliding on a shared host. The libvirt backend
-// implements it; the single-user macOS backends do not. Callers (start)
-// type-assert and invoke it while the VM is stopped; it reports whether an
-// upgrade was performed.
-type ResourceNameUpgrader interface {
-	UpgradeResourceNames(ctx context.Context, inst *config.Instance, paths *config.Paths) (bool, error)
+// LegacyHaltChecker is an optional backend capability: verifying that a
+// pre-v0.11 instance's VM, which lives under the old shared resource names, is
+// halted before its disk is read or removed. The libvirt backend implements it;
+// the macOS backends never changed their names, so they do not. Callers (export,
+// remove) type-assert it for instances where config.Instance.IsPreV011 is true.
+type LegacyHaltChecker interface {
+	EnsureLegacyHalted(inst *config.Instance, paths *config.Paths) error
+}
+
+// LegacyDomainRemover is an optional backend capability: undefining a pre-v0.11
+// instance's VM, which lives under the old shared domain name, without touching
+// its storage. Implementations must remove the domain only when it provably
+// belongs to the instance; removed reports whether it did. The libvirt backend
+// implements it alongside LegacyHaltChecker.
+type LegacyDomainRemover interface {
+	RemoveLegacyDomain(inst *config.Instance, paths *config.Paths) (removed bool, err error)
 }
 
 // ErrSubnetConflict reports that a just-defined network turned out to overlap a
@@ -570,15 +577,7 @@ type StorageEnforcer interface {
 	// /var/lib/libvirt/images/abox, or a user-configured storage_dir the caller
 	// already owns (which is group-shared, never chowned) — so images created
 	// there are reachable and readable by the VM process via group membership.
-	//
-	// When regroup is true, the helper ALSO walks the caller's own subtree and
-	// restores the QEMU group + modes on every entry — used by `abox migrate`
-	// after relocating files chowned them to the caller's primary group (losing
-	// the QEMU group). The regroup walk is always confined to the caller's own
-	// per-uid subtree (derived from the socket peer credentials, never from
-	// path), and is refused for a user-configured root. Per-instance
-	// create/import pass regroup=false.
-	EnsureStorageRoot(ctx context.Context, path string, regroup bool) error
+	EnsureStorageRoot(ctx context.Context, path string) error
 }
 
 // StorageEnforcerProvider lazily yields a StorageEnforcer. Like the egress

@@ -8,6 +8,7 @@ import (
 
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
+	"github.com/sandialabs/abox/internal/iostreams"
 )
 
 // fakeBackend is a minimal backend.Backend used to exercise factory selection,
@@ -378,5 +379,71 @@ func TestBackendForNew_RejectsExperimental(t *testing.T) {
 	}
 	if b.Name() != "risky" {
 		t.Errorf("BackendForNew() = %q, want %s to still select the experimental backend", b.Name(), EnvBackend)
+	}
+}
+
+func TestPushNonInteractivePrivilege_Restores(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	f := &Factory{IO: ios}
+
+	for _, before := range []bool{false, true} {
+		f.SetNonInteractivePrivilege(before)
+		outer := f.PushNonInteractivePrivilege(!before)
+		if got := f.NonInteractivePrivilege(); got != !before {
+			t.Fatalf("after push: got %v, want %v", got, !before)
+		}
+		inner := f.PushNonInteractivePrivilege(before)
+		inner()
+		if got := f.NonInteractivePrivilege(); got != !before {
+			t.Fatalf("after nested restore: got %v, want %v", got, !before)
+		}
+		outer()
+		if got := f.NonInteractivePrivilege(); got != before {
+			t.Fatalf("after restore: got %v, want %v", got, before)
+		}
+	}
+}
+
+func TestPushNonInteractivePrivilegeFromTTY(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	f := &Factory{IO: ios}
+
+	// Non-TTY: forced non-interactive, then restored.
+	restore := f.PushNonInteractivePrivilegeFromTTY()
+	if !f.NonInteractivePrivilege() {
+		t.Error("non-TTY: expected non-interactive")
+	}
+	restore()
+	if f.NonInteractivePrivilege() {
+		t.Error("non-TTY: expected restore to false")
+	}
+
+	// TTY: the current value is left unchanged (both false and true).
+	ios.SetTerminal(true)
+	for _, before := range []bool{false, true} {
+		f.SetNonInteractivePrivilege(before)
+		restore := f.PushNonInteractivePrivilegeFromTTY()
+		if got := f.NonInteractivePrivilege(); got != before {
+			t.Errorf("TTY before=%v: got %v, want unchanged", before, got)
+		}
+		restore()
+		if got := f.NonInteractivePrivilege(); got != before {
+			t.Errorf("TTY before=%v: after restore got %v", before, got)
+		}
+	}
+}
+
+func TestPreauthorizeEgress_NoopWithoutTTY(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	// Config/backends are nil: a non-TTY or non-interactive factory must
+	// return before touching them (no backend lookup, no helper spawn).
+	f := &Factory{IO: ios}
+	if err := f.PreauthorizeEgress("x"); err != nil {
+		t.Errorf("non-TTY: unexpected error %v", err)
+	}
+	ios.SetTerminal(true)
+	f.SetNonInteractivePrivilege(true)
+	if err := f.PreauthorizeEgress("x"); err != nil {
+		t.Errorf("TTY + non-interactive: unexpected error %v", err)
 	}
 }

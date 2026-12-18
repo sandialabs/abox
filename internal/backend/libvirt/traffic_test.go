@@ -28,6 +28,7 @@ type fakeEnforcer struct {
 	applyCalled  bool
 	removeBridge string
 	removeCalled bool
+	removeErr    error
 	applyErr     error
 	verifyBridge string
 	verifyCalled bool
@@ -45,7 +46,7 @@ func (f *fakeEnforcer) Apply(ctx context.Context, bridge string, p backend.Egres
 func (f *fakeEnforcer) Remove(ctx context.Context, bridge string, p backend.EgressPolicy) error {
 	f.removeCalled = true
 	f.removeBridge = bridge
-	return nil
+	return f.removeErr
 }
 
 func (f *fakeEnforcer) Verify(ctx context.Context, bridge string, p backend.EgressPolicy) (bool, error) {
@@ -136,7 +137,7 @@ func testInstance() *config.Instance {
 // wantFilterName is the nwfilter name the test instance resolves to; used to seed
 // the virsh mock so its responses match what the controller looks up.
 func wantFilterName() string {
-	return testInstance().ResolvedFilterName()
+	return filterName(testInstance().Name)
 }
 
 // TestDefineHappyPath: Define generates+defines the nwfilter and installs the

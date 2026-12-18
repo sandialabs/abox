@@ -191,15 +191,22 @@ func resolveRuntimePair(socketPath, pidFile string) (string, string) {
 	return legacySocket, legacyPID
 }
 
+// fileOwner is a test seam over sysutil.FileOwner: tests cannot create a
+// foreign-owned file without root.
+var fileOwner = sysutil.FileOwner
+
 // LegacyOwnedRuntimeFile returns the legacy (shared temp dir) location of a
 // runtime file when it exists AND is owned by the current user, else "".
+// Callers (stopDaemon, start's reclaimLegacyDaemon) signal the PID it names
+// and delete it, so a file planted by another user in the shared temp dir
+// must never pass.
 func LegacyOwnedRuntimeFile(basename string) string {
 	legacy := config.LegacyRuntimePath(basename)
 	info, err := os.Lstat(legacy)
 	if err != nil {
 		return ""
 	}
-	if uid, _, ok := sysutil.FileOwner(info); ok && uid == os.Getuid() {
+	if uid, _, ok := fileOwner(info); ok && uid == os.Getuid() {
 		return legacy
 	}
 	return ""

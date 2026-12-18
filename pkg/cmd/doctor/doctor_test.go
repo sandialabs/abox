@@ -15,6 +15,7 @@ import (
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/internal/errhint"
+	"github.com/sandialabs/abox/internal/instance"
 	"github.com/sandialabs/abox/internal/iostreams"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 	"github.com/sandialabs/abox/pkg/cmdutil"
@@ -312,16 +313,19 @@ func TestFilterStateForVM(t *testing.T) {
 	}
 }
 
-// TestResourceNamesResult pins the naming-scheme grading: a pending upgrade to
-// per-user names is advisory (the next start performs it) and must not fail
-// doctor's exit code.
+// TestResourceNamesResult pins the naming-scheme grading: an instance this
+// version does not manage is a hard failure carrying the salvage hint.
 func TestResourceNamesResult(t *testing.T) {
-	if r := resourceNamesResult(true, "dev"); kind(r) != kindPass {
+	if r := resourceNamesResult(nil); kind(r) != kindPass {
 		t.Errorf("current names: kind = %v, want pass (%+v)", kind(r), r)
 	}
-	r := resourceNamesResult(false, "dev")
-	if kind(r) != kindWarn {
-		t.Errorf("legacy names: kind = %v, want warn (%+v)", kind(r), r)
+	legacy := &config.Instance{Name: "dev", Backend: "libvirt", Bridge: config.LegacyBridgeName("dev")}
+	r := resourceNamesResult(instance.RequireCurrent(legacy))
+	if kind(r) != kindFail {
+		t.Errorf("legacy names: kind = %v, want fail (%+v)", kind(r), r)
+	}
+	if !strings.Contains(r.Hint, "abox export dev") {
+		t.Errorf("legacy names: hint %q lacks the export salvage path", r.Hint)
 	}
 }
 
@@ -393,8 +397,8 @@ func TestEgressEnforcedResult(t *testing.T) {
 		wantDetail    string
 	}{
 		{"active and kernel-verified", true, nil, true, kindPass, ""},
-		// Both passes; only the annotation tells an unverified marker apart.
-		{"marker only (macOS pf)", true, nil, false, kindPass, "live pf state not verified"},
+		// A marker survives pfctl -d / -F all, so it can only warn.
+		{"marker only (macOS pf) is never a pass", true, nil, false, kindWarn, "live pf state not verified"},
 		{"not enforced", false, nil, true, kindFail, ""},
 		{"cannot verify", false, errBoom, true, kindWarn, ""},
 	}
@@ -518,25 +522,17 @@ func TestDuplicateSubnets(t *testing.T) {
 	}
 }
 
-func TestCheckFilterConsistency(t *testing.T) {
-	alive := CheckResult{Passed: true}
-	dead := CheckResult{}
-
+// TestCheckFilterConsistency_BothDead holds on every platform: with no live
+// PID and no RPC there is nothing to cross-check (where PID probing is
+// unsupported the check skips for that reason instead). The PID-dependent
+// states live in consistency_unix_test.go.
+func TestCheckFilterConsistency_BothDead(t *testing.T) {
 	// PID file in a temp dir never references a live process.
 	stalePID := t.TempDir() + "/dns.pid"
-
-	t.Run("rpc alive, pid dead -> warn", func(t *testing.T) {
-		r := checkFilterConsistency(CheckNameDNSConsistency, "dnsfilter", "dev", stalePID, "svc.log", alive, 0, 0)
-		if kind(r) != kindWarn {
-			t.Fatalf("kind = %v, want warn (%+v)", kind(r), r)
-		}
-	})
-	t.Run("both dead -> skip (already reported)", func(t *testing.T) {
-		r := checkFilterConsistency(CheckNameDNSConsistency, "dnsfilter", "dev", stalePID, "svc.log", dead, 0, 0)
-		if kind(r) != kindSkip {
-			t.Fatalf("kind = %v, want skip (%+v)", kind(r), r)
-		}
-	})
+	r := checkFilterConsistency(CheckNameDNSConsistency, "dnsfilter", "dev", stalePID, "svc.log", CheckResult{}, 0, 0)
+	if kind(r) != kindSkip {
+		t.Fatalf("kind = %v, want skip (%+v)", kind(r), r)
+	}
 }
 
 // TestHostProbes_SkipWhenVMStopped verifies neither probe runs for a stopped
@@ -558,5 +554,61 @@ func TestHostProbeAddr(t *testing.T) {
 	}
 	if got := hostProbeAddr("192.168.130.1"); got != "192.168.130.1" {
 		t.Errorf("hostProbeAddr(gateway) = %q, want gateway", got)
+	}
+}
+
+// TestResultRendering_SanitizesGuestText pins that guest-controlled text in a
+// result (e.g. the guest's HTTP_PROXY value) cannot inject terminal escapes or
+// line breaks into either the plain or the TUI output.
+func TestResultRendering_SanitizesGuestText(t *testing.T) {
+	r := CheckResult{
+		Name:    "Proxy environment",
+		Details: "HTTP_PROXY=x\r\x1b[32m✓ forged\u009b2J\nnext",
+		Hint:    "Expected \x1b]52;c;ZXZpbA==\x07",
+	}
+	check := func(t *testing.T, out string) {
+		t.Helper()
+		for _, bad := range []string{"\x1b", "\r", "\x07", "\u009b"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("output contains %q: %q", bad, out)
+			}
+		}
+		if strings.Contains(out, "forged\n") || strings.Contains(out, "\nnext") {
+			t.Errorf("guest newline leaked into output: %q", out)
+		}
+	}
+	t.Run("plain", func(t *testing.T) {
+		var sb strings.Builder
+		printResult(&sb, r)
+		check(t, sb.String())
+	})
+	t.Run("tui", func(t *testing.T) {
+		m := tuiModel{results: []CheckResult{r}}
+		var sb strings.Builder
+		m.writeResultList(&sb, kindFail)
+		if sb.Len() == 0 {
+			t.Fatal("writeResultList rendered nothing for a failed result")
+		}
+		check(t, sb.String())
+	})
+}
+
+func TestHealthcheckResolved(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+		want   bool
+	}{
+		{"getent ahosts answer", "127.0.0.1       STREAM healthcheck.abox.local\n127.0.0.1       DGRAM  \n127.0.0.1       RAW    \n", true},
+		{"empty (NXDOMAIN or timeout)", "", false},
+		{"wrong address", "10.10.12.1      STREAM healthcheck.abox.local\n", false},
+		{"loopback only as substring", "127.0.0.10      STREAM healthcheck.abox.local\n", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := healthcheckResolved(tt.output); got != tt.want {
+				t.Errorf("healthcheckResolved(%q) = %v, want %v", tt.output, got, tt.want)
+			}
+		})
 	}
 }

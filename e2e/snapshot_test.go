@@ -127,9 +127,7 @@ func TestSnapshotLifecycle(t *testing.T) {
 		if result.Success() {
 			t.Error("Snapshot create should fail when instance is running")
 		}
-		if !strings.Contains(result.Stderr, "must be stopped") && !strings.Contains(result.Stdout, "must be stopped") {
-			t.Errorf("Expected 'must be stopped' error, got: %s %s", result.Stdout, result.Stderr)
-		}
+		assertRequiresStopped(t, result)
 
 		// Create a snapshot while stopped for revert test
 		inst.forceStop()
@@ -146,12 +144,20 @@ func TestSnapshotLifecycle(t *testing.T) {
 		if result.Success() {
 			t.Error("Snapshot revert should fail when instance is running")
 		}
-		if !strings.Contains(result.Stderr, "must be stopped") && !strings.Contains(result.Stdout, "must be stopped") {
-			t.Errorf("Expected 'must be stopped' error, got: %s %s", result.Stdout, result.Stderr)
-		}
+		assertRequiresStopped(t, result)
 
 		// Cleanup temp snapshot
 		inst.forceStop()
 		env.run("snapshot", "remove", inst.name, "temp-snap", "--force")
 	})
+}
+
+// assertRequiresStopped checks for instance.EnsureStopped's refusal: the
+// "instance X is running" error plus its "Stop it first" hint.
+func assertRequiresStopped(t *testing.T, result *runResult) {
+	t.Helper()
+	out := result.Stdout + result.Stderr
+	if !strings.Contains(out, "is running") || !strings.Contains(out, "Stop it first") {
+		t.Errorf("Expected 'is running ... Stop it first' error, got: %s", out)
+	}
 }

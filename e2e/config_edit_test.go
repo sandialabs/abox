@@ -46,6 +46,13 @@ func TestConfigEditSubnet(t *testing.T) {
 			t.Errorf("Expected running-instance error, got: %s %s", result.Stdout, result.Stderr)
 		}
 
+		// Let first boot finish before the hard stop: until cloud-init's
+		// final-stage writeback flushes the grown XFS root (RHEL 8/9 images),
+		// a hard power-off leaves root unmountable on those kernels.
+		if !inst.waitForSSH(120 * time.Second) {
+			t.Fatal("SSH did not become available")
+		}
+		inst.waitForCloudInit()
 		inst.forceStop()
 	})
 

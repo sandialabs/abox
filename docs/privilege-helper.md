@@ -23,7 +23,7 @@ The helper exposes a minimal `Egress` gRPC service — 6 RPCs total:
 
 | RPC | Purpose |
 |-----|---------|
-| `EnsureStorageRoot` | provision the caller's per-user disk storage root AND its `instances`/`base` subdirectories (each owned by the caller, setgid to the QEMU group), idempotent. The helper derives the caller from the socket peer uid and creates only `<parent>/<uid>` (and the two subdirs under it) — never an arbitrary path — or, for a [custom storage location](#custom-storage-location), group-shares a directory the caller already owns. With `regroup` set (used by `abox migrate`, default root only) it also re-groups the caller's own subtree to the QEMU group after files were relocated. |
+| `EnsureStorageRoot` | provision the caller's per-user disk storage root AND its `instances`/`base` subdirectories (each owned by the caller, setgid to the QEMU group), idempotent; an existing subdirectory must already be owned by the caller, or the helper refuses it. The helper derives the caller from the socket peer uid and creates only `<parent>/<uid>` (and the two subdirs under it) — never an arbitrary path — or, for a [custom storage location](#custom-storage-location), group-shares a directory the caller already owns. The `regroup` request field (formerly used by `abox migrate`, removed in v0.11) is refused. |
 | `Apply`    | install the DNS REDIRECT (nat table) + INPUT accepts for a bridge (idempotent) |
 | `Remove`   | flush abox's egress rules for a bridge — scoped to abox's own ports so unrelated rules survive (idempotent) |
 | `Verify`   | report whether the host-side DNS redirect + accepts are in force |
@@ -35,10 +35,10 @@ helper refuses to touch a bridge the caller does not own. Each request carries
 the instance name; the helper recomputes the caller's bridge from its socket
 peer uid (SO_PEERCRED — never from request contents) plus that name and
 requires an exact match, the same "allowlist of one" model `EnsureStorageRoot`
-uses for storage paths. A bridge still on the legacy pre-multi-user name-only
-scheme cannot be ownership-verified: it is allowed for `Remove`/`Verify` only
-(audit-logged), so old instances stay stoppable until `abox start` upgrades
-them to per-user names, and refused for `Apply`. VMware `vmnetN` interfaces
+uses for storage paths. The name-only bridges of libvirt instances created by
+abox v0.10 or earlier cannot be ownership-verified, so every operation on them
+is refused (see [Troubleshooting](troubleshooting.md#pre-v011-instances-libvirt)).
+VMware `vmnetN` interfaces
 (shared VMware infrastructure, experimental backend) are allowed with an audit
 record. Because the request field is new, **abox and abox-helper must be
 upgraded together**: an old abox sends no instance name, which a new helper
@@ -98,10 +98,8 @@ storage_dir: /scratch/me/abox
 
 No admin configuration is needed. The setting applies to instances created
 afterwards; existing instances keep the `storage_dir` recorded in their own
-`config.yaml`. `abox migrate` always targets the default root, and the helper's
-regroup repair is refused for custom roots: if a backup restore or a copy that
-drops group ownership strips the QEMU group from disks under a custom root, fix
-it yourself (e.g. copy the files back into the setgid directory, or
+`config.yaml`. If a backup restore or a copy that drops group ownership strips
+the QEMU group from disks, fix it yourself (e.g. copy the files back into the setgid directory, or
 `chgrp`/`chmod g+r` them). The directory must not overlap abox's data directory
 (`~/.local/share/abox`, honors `XDG_DATA_HOME`), and must not itself be a
 symlink (the helper opens it without following symlinks; use the resolved
@@ -162,9 +160,16 @@ make build-helper
 make install-helper  # Creates abox group, installs with setuid
 ```
 
-**From deb package:**
+**From a deb or rpm package:**
 
-The package postinst script automatically creates the `abox` group and sets up the setuid binary.
+The package postinst script automatically creates the `abox` group and sets up
+the setuid binary at `/usr/bin/abox-helper`.
+
+Use one install method, not both. If `/usr/local/bin/abox-helper` from an earlier
+`make install-helper` is still present, it takes precedence over the packaged
+`/usr/bin/abox-helper` (see [Detection priority](#detection-priority)), and a
+stale copy fails the [version check](#version-check). Remove it with
+`sudo rm /usr/local/bin/abox-helper` when switching to packages.
 
 ### Setup
 
@@ -209,7 +214,7 @@ Each log entry includes the RPC method called and the result (success/error).
 abox checks for privilege escalation methods in this order:
 
 1. **External helper** (`ABOX_PRIVILEGE_SOCKET` + `ABOX_PRIVILEGE_TOKEN` env vars) - for e2e tests
-2. **Setuid helper** - checks `/usr/local/bin/abox-helper` and `/usr/bin/abox-helper`
+2. **Setuid helper** - checks `/usr/local/bin/abox-helper`, then `/usr/bin/abox-helper`; the first usable one wins
 3. **sudo/pkexec** - interactive password prompt
 
 > **Security note (external helper mode).** `ABOX_PRIVILEGE_TOKEN` passed as an
@@ -231,8 +236,10 @@ a `make` build of the same tag (`v0.10.1`, short commit).
 - **Release CLI** (a clean tagged version such as `v0.10.1` or `v0.11.0-rc.1`):
   any mismatch is a hard error, including a helper that is a development build.
   This catches a stale setuid helper left behind after upgrading the CLI, or a
-  leftover dev build from an earlier `make install-helper`. Reinstall the
-  helper with `sudo make install-helper` or your package manager.
+  leftover dev build from an earlier `make install-helper`. The error names
+  the helper binary that was used: reinstall a `/usr/local/bin` copy from the
+  same checkout as the CLI (or `sudo rm` it to fall through to a packaged
+  `/usr/bin` helper), and upgrade a packaged one with your package manager.
 - **Development CLI** (untagged or dirty `git describe` output, e.g.
   `v0.10.0-3-gabc1234-dirty`): a mismatch prints a warning and continues, so
   you don't have to reinstall the helper after every commit. Reinstall it when
@@ -242,10 +249,15 @@ This applies to the external helper (`ABOX_PRIVILEGE_SOCKET`) too.
 
 ### Uninstalling
 
+Installed from source:
+
 ```bash
 sudo rm /usr/local/bin/abox-helper
 sudo groupdel abox  # Optional: remove the group
 ```
+
+Installed from a package, remove the package (`sudo apt remove abox` or
+`sudo dnf remove abox`); it owns `/usr/bin/abox-helper`.
 
 ## Option 2: sudoers.d NOPASSWD
 

@@ -12,18 +12,17 @@ import (
 var safeBridgeChars = regexp.MustCompile(`^[a-zA-Z0-9\-]+$`)
 
 // safeVMNetName matches VMware host-only/NAT interface names (e.g. "vmnet2"),
-// which are not created by abox and so lack the abox-/ab- prefix.
+// which are not created by abox and so lack the abx- prefix.
 var safeVMNetName = regexp.MustCompile(`^vmnet[0-9]+$`)
 
-// ValidateBridgeName validates a bridge interface name.
-// Must start with "abx-" (the per-user hashed derivation), "abox-" or "ab-"
-// (the legacy name-only derivations: plain, and hashed for instance names too
-// long for the 15-char Linux bridge limit), or be a VMware vmnet interface name
-// ("vmnetN") used by the VMware backend. The prefixes are deliberately disjoint
-// so the helper can tell per-user bridges from legacy ones by name alone.
+// ValidateBridgeName validates a bridge interface name: it must start with
+// "abx-" (the per-user hashed derivation) or be a VMware vmnet interface name
+// ("vmnetN") used by the VMware backend. The name-only bridges of pre-v0.11
+// libvirt instances ("abox-", "ab-") are refused: their ownership cannot be
+// verified, and v0.11 never creates them.
 func ValidateBridgeName(name string) error {
-	if !strings.HasPrefix(name, "abx-") && !strings.HasPrefix(name, "abox-") && !strings.HasPrefix(name, "ab-") && !safeVMNetName.MatchString(name) {
-		return fmt.Errorf("bridge name must start with 'abx-', 'abox-' or 'ab-', or be a 'vmnetN' name: %s", name)
+	if !strings.HasPrefix(name, "abx-") && !safeVMNetName.MatchString(name) {
+		return fmt.Errorf("bridge name must start with 'abx-' or be a 'vmnetN' name: %s", name)
 	}
 
 	// Linux bridge names are limited to IFNAMSIZ (16 bytes including null terminator = 15 chars)

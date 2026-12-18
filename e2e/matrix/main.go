@@ -37,6 +37,8 @@ type result struct {
 	Passed   bool
 	Duration time.Duration
 	LogFile  string
+
+	FailedTests []string // test names from "--- FAIL:" lines (failed cells only)
 }
 
 // backendOutcome records the per-backend result: either it was skipped
@@ -212,15 +214,18 @@ func run(filterBases, backendsFlag []string, autoPull, short bool, timeout strin
 			fmt.Printf("[%s %d/%d] Testing %s ...\n", backendName, i+1, len(bases), base)
 
 			r := runTests(backendName, base, logDir, timeout, short, runFilter, env)
-			baseResults = append(baseResults, r)
 
 			if r.Passed {
 				fmt.Printf("  PASS (%s)\n\n", formatDuration(r.Duration))
 			} else {
 				fmt.Printf("  FAIL (%s)\n", formatDuration(r.Duration))
+				summary, scanErr := extractFailures(r.LogFile)
+				r.FailedTests = summary.FailedTests
+				printFailures(r.LogFile, summary, scanErr)
 				printTail(r.LogFile, 20)
 				fmt.Println()
 			}
+			baseResults = append(baseResults, r)
 		}
 		outcomes = append(outcomes, backendOutcome{
 			Backend:     backendName,
@@ -660,6 +665,9 @@ func printReport(outcomes []backendOutcome, logDir string, totalDuration time.Du
 				status = "FAIL"
 			}
 			fmt.Fprintf(&b, "  %-*s  %-6s  %s\n", maxBase, r.Base, status, formatDuration(r.Duration))
+			if len(r.FailedTests) > 0 {
+				fmt.Fprintf(&b, "    failed: %s\n", strings.Join(r.FailedTests, ", "))
+			}
 		}
 	}
 

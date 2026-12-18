@@ -106,6 +106,13 @@ func collectInstance(f *factory.Factory, name string) instanceJSON {
 	item.CPUs = inst.CPUs
 	item.Memory = inst.Memory
 
+	// v0.11 does not manage these instances' host objects, so their VM state
+	// cannot be queried; name the salvage path instead of "unknown".
+	if inst.IsPreV011() || inst.HasForeignNames() {
+		item.State = "legacy"
+		return item
+	}
+
 	be, err := f.BackendFor(name)
 	if err != nil {
 		be, err = f.AutoDetectBackend()

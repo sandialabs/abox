@@ -10,6 +10,7 @@ import (
 
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
+	"github.com/sandialabs/abox/internal/instance"
 	"github.com/sandialabs/abox/internal/logging"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 	"github.com/sandialabs/abox/pkg/cmd/remove"
@@ -101,11 +102,19 @@ func runPrune(ctx context.Context, opts *Options) error {
 }
 
 // isStale returns true if the VM process is gone (shut off or crashed). An
-// in-shutdown VM is still active and holds its disk, so it is not stale; this
-// must agree with the state.Active() recheck before removal, or dry-run would
-// list instances that the real run then always skips.
+// in-shutdown or unknown-state VM may still hold its disk, so it is not stale.
+// Discovery and the pre-removal recheck both go through vmIsStale, so dry-run
+// lists exactly what the real run would remove.
 func isStale(state backend.VMState) bool {
 	return state.Halted()
+}
+
+// vmIsStale reports whether the named instance's VM is positively halted, using
+// EffectiveState so a backend whose State lags (Unknown while the process is
+// alive) is never mistaken for stopped.
+func vmIsStale(vm backend.VMManager, name string) (bool, backend.VMState) {
+	state := backend.EffectiveState(vm, name)
+	return isStale(state), state
 }
 
 // findStaleInstances returns instance names whose VMs are stopped or crashed.
@@ -113,13 +122,17 @@ func findStaleInstances(opts *Options, names []string) []string {
 	var stopped []string
 	var backendErrors int
 	for _, name := range names {
+		if inst, _, err := config.Load(name); err == nil && instance.RequireCurrent(inst) != nil {
+			fmt.Fprintf(opts.Factory.IO.ErrOut, "skipping %s: not managed by this version (see `abox status %s`)\n", name, name)
+			continue
+		}
 		be, err := opts.Factory.BackendFor(name)
 		if err != nil {
 			fmt.Fprintf(opts.Factory.IO.ErrOut, "warning: cannot check state of %s: %v\n", name, err)
 			backendErrors++
 			continue
 		}
-		if isStale(be.VM().State(name)) {
+		if stale, _ := vmIsStale(be.VM(), name); stale {
 			stopped = append(stopped, name)
 		}
 	}
@@ -161,12 +174,17 @@ func pruneInstances(ctx context.Context, opts *Options) (bool, int, error) {
 	removed := 0
 	for _, name := range stopped {
 		// Re-check state to avoid removing an instance started since discovery.
-		if be, err := opts.Factory.BackendFor(name); err == nil {
-			state := be.VM().State(name)
-			if state.Active() {
-				fmt.Fprintf(opts.Factory.IO.ErrOut, "  skipping %s: state changed to %s\n", name, state)
-				continue
-			}
+		// Fail closed, matching discovery (isStale requires Halted): anything
+		// not positively halted — including Unknown or an unresolvable
+		// backend — is skipped rather than force-removed.
+		be, err := opts.Factory.BackendFor(name)
+		if err != nil {
+			fmt.Fprintf(opts.Factory.IO.ErrOut, "  skipping %s: could not re-check state: %v\n", name, err)
+			continue
+		}
+		if stale, state := vmIsStale(be.VM(), name); !stale {
+			fmt.Fprintf(opts.Factory.IO.ErrOut, "  skipping %s: state changed to %s\n", name, state)
+			continue
 		}
 
 		fmt.Fprintf(w, "Removing %s...\n", name)

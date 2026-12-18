@@ -127,13 +127,8 @@ message PfInstanceReq { string instance = 1; }
 // can only ever create the caller's own directory — never an arbitrary path.
 message EnsureStorageRootReq {
   string path = 1;  // expected /var/lib/libvirt/images/abox/<uid>
-  // regroup, when set, additionally walks the caller's OWN <uid> subtree after
-  // provisioning the root and chgrps every entry to the resolved QEMU group and
-  // fixes modes (dirs setgid, files group-readable). Used by `abox migrate`
-  // after relocating files chowned them to the caller's primary group (which
-  // loses the QEMU group). The walk root is ALWAYS the peer-uid's own subtree
-  // (derived from the socket credentials, never from this field), never follows
-  // symlinks out of it, and is otherwise a no-op.
+  // regroup is deprecated: it served `abox migrate`, removed in v0.11. The
+  // helper refuses any request that sets it.
   bool regroup = 2;
 }
 

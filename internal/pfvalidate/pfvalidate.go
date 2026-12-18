@@ -16,10 +16,13 @@
 package pfvalidate
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"regexp"
+	"strings"
 )
 
 // BridgeNameRE matches the VM bridge interface names abox drives on macOS:
@@ -99,4 +102,55 @@ func ParseSubnet24(subnet string) (network net.IPNet, gateway net.IP, err error)
 	copy(gw, net4)
 	gw[3] = 1
 	return net.IPNet{IP: net4, Mask: ipnet.Mask}, gw, nil
+}
+
+// AnchorRoot is the parent pf anchor every abox per-instance anchor lives
+// under. /etc/pf.conf references it with a single-level wildcard
+// (`anchor "abox/*"` / `rdr-anchor "abox/*"`), so per-instance anchors must be
+// direct children of it — never nested deeper.
+const AnchorRoot = "abox"
+
+// maxAnchorComponent is the longest single pf anchor name component the kernel
+// accepts (PF_ANCHOR_NAME_SIZE is 64 including the NUL terminator).
+const maxAnchorComponent = 63
+
+// anchorHashLen is the number of hex digits of the (uid, instance) digest kept
+// when a name must be shortened to fit maxAnchorComponent.
+const anchorHashLen = 8
+
+// AnchorName returns the per-user pf anchor path for an instance:
+// "abox/u<uid>_<instance>". It is the single builder for anchor names on both
+// sides of the trust boundary — the helper derives the anchor from the socket
+// peer uid (never from client input), and the client uses the same function
+// only for human-facing hints.
+//
+// The '_' separator makes the per-user namespace disjoint from legacy
+// (pre-multi-user) anchors, which were "abox/<instance>": ValidateInstanceName
+// forbids '_', so no legacy name can ever collide with a per-user one. When the
+// component would exceed the kernel's 63-byte limit the instance part is
+// truncated and suffixed with a short digest of (uid, instance), keeping names
+// unique and deterministic.
+func AnchorName(uid int, instance string) string {
+	prefix := fmt.Sprintf("u%d_", uid)
+	component := prefix + instance
+	if len(component) > maxAnchorComponent {
+		sum := sha256.Sum256(fmt.Appendf(nil, "%d/%s", uid, instance))
+		digest := hex.EncodeToString(sum[:])[:anchorHashLen]
+		keep := max(maxAnchorComponent-len(prefix)-len(digest)-1, 0)
+		component = prefix + instance[:min(keep, len(instance))] + "_" + digest
+	}
+	return AnchorRoot + "/" + component
+}
+
+// LegacyAnchorName returns the pre-multi-user anchor path for an instance
+// ("abox/<instance>"). Such anchors carry no owner, so the helper never loads
+// into them; it only flushes them (see the helper's FlushAnchor).
+func LegacyAnchorName(instance string) string {
+	return AnchorRoot + "/" + instance
+}
+
+// IsUserAnchor reports whether anchor is in uid's per-user namespace. The
+// trailing '_' in the prefix keeps uid 5 from matching uid 50's anchors.
+func IsUserAnchor(uid int, anchor string) bool {
+	return strings.HasPrefix(anchor, fmt.Sprintf("%s/u%d_", AnchorRoot, uid))
 }

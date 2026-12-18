@@ -82,6 +82,10 @@ type stopRecord struct {
 	forceStopped  bool
 	stopped       []string // daemons stopped: "monitor", "http", "dns"
 	out           *bytes.Buffer
+
+	factory                *factory.Factory // set by setupStoppedInstance
+	daemonsStoppedAtRemove int              // len(stopped) when egress Remove ran
+	nonInteractiveAtRemove bool             // factory privilege mode when egress Remove ran
 }
 
 // setupStoppedInstance saves an instance backed by a registered mock backend
@@ -107,6 +111,8 @@ func setupStoppedInstance(t *testing.T, state backend.VMState, rec *stopRecord) 
 		EgressControllerFunc: func() backend.EgressController {
 			return &mock.EgressController{RemoveFunc: func(context.Context, *config.Instance) error {
 				rec.egressRemoved = true
+				rec.daemonsStoppedAtRemove = len(rec.stopped)
+				rec.nonInteractiveAtRemove = rec.factory.NonInteractivePrivilege()
 				return nil
 			}}
 		},
@@ -143,6 +149,7 @@ func setupStoppedInstance(t *testing.T, state backend.VMState, rec *stopRecord) 
 	f := factory.New()
 	f.IO, _, rec.out, _ = iostreams.Test()
 	f.ColorScheme = cmdutil.NewColorScheme(false)
+	rec.factory = f
 	return &Options{Factory: f}
 }
 
@@ -194,6 +201,46 @@ func TestRunStop_CrashedCleansUp(t *testing.T) {
 	}
 	if out := rec.out.String(); !strings.Contains(out, "cleaned up") {
 		t.Errorf("output missing cleanup notice: %q", out)
+	}
+}
+
+// TestRunStop_DaemonsStoppedBeforeEgressRemoval: the filter daemons are reaped
+// before the (privileged, possibly prompting) egress teardown, so interrupting
+// that teardown cannot leave the filters running.
+func TestRunStop_DaemonsStoppedBeforeEgressRemoval(t *testing.T) {
+	var rec stopRecord
+	opts := setupStoppedInstance(t, backend.VMStateCrashed, &rec)
+
+	if err := runStop(context.Background(), opts, "stoppy"); err != nil {
+		t.Fatalf("runStop: %v", err)
+	}
+	if !rec.egressRemoved {
+		t.Fatal("egress rules not removed")
+	}
+	if rec.daemonsStoppedAtRemove != 2 {
+		t.Errorf("daemons stopped before egress removal = %d, want 2 (http, dns)", rec.daemonsStoppedAtRemove)
+	}
+}
+
+// TestRunStop_ScopesNonInteractivePrivilege: stop disables interactive
+// escalation for its egress teardown on a non-TTY, but must restore the
+// factory's previous mode afterwards. Otherwise restart (stop then start on one
+// Factory) fails start with ErrInteractivePrivilegeRequired.
+func TestRunStop_ScopesNonInteractivePrivilege(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		var rec stopRecord
+		opts := setupStoppedInstance(t, backend.VMStateCrashed, &rec)
+		opts.Factory.SetNonInteractivePrivilege(before)
+
+		if err := runStop(context.Background(), opts, "stoppy"); err != nil {
+			t.Fatalf("runStop: %v", err)
+		}
+		if !rec.nonInteractiveAtRemove {
+			t.Errorf("before=%v: egress teardown ran with interactive escalation on a non-TTY", before)
+		}
+		if got := opts.Factory.NonInteractivePrivilege(); got != before {
+			t.Errorf("before=%v: privilege mode after stop = %v, want restored to %v", before, got, before)
+		}
 	}
 }
 

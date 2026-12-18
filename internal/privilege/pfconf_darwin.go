@@ -14,7 +14,7 @@ import (
 
 // PF anchor reference management for /etc/pf.conf.
 //
-// pfctl loads per-instance rules into the abox/<name> sub-anchor namespace,
+// pfctl loads per-instance rules into the abox/u<uid>_<name> sub-anchor namespace,
 // but the kernel only descends into those anchors during evaluation if the
 // main ruleset references them. macOS's default /etc/pf.conf doesn't, so we
 // add two lines: one to the translation section, one to the filter section.

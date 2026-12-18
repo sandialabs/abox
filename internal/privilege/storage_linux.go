@@ -7,14 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -58,6 +56,12 @@ func (s *EgressServer) EnsureStorageRoot(_ context.Context, req *rpc.EnsureStora
 	// subdir. This makes the operation an allowlist of one: a client can never
 	// provision another user's — or an arbitrary — directory.
 	uid := s.allowedUID
+	// regroup (a recursive chgrp of the caller's subtree) only existed for
+	// `abox migrate`, removed in v0.11. Refuse it from an outdated client rather
+	// than silently ignoring the request.
+	if req.GetRegroup() {
+		return nil, errors.New("regroup is no longer supported; abox and abox-helper versions must match")
+	}
 	want := filepath.Join(libvirtImagesParent, strconv.Itoa(uid))
 	if filepath.Clean(req.GetPath()) != want {
 		// Not the default root: the only other thing a caller may ask for is to
@@ -89,24 +93,11 @@ func (s *EgressServer) EnsureStorageRoot(_ context.Context, req *rpc.EnsureStora
 	// client creates per-instance leaves, MUST be provisioned here, as root:
 	// see sharedStorageSubdirs for why an unprivileged chmod can never make
 	// (or keep) them setgid.
-	for _, sub := range sharedStorageSubdirs {
-		if err := ensureDir(filepath.Join(want, sub), uid, gid, storageRootMode); err != nil {
-			return nil, fmt.Errorf("failed to prepare %s: %w", filepath.Join(want, sub), err)
-		}
+	if err := ensureSharedSubdirs(want, uid, gid); err != nil {
+		return nil, err
 	}
 
-	// regroup: after `abox migrate` relocated files (chowning them to the caller's
-	// primary group), walk the caller's OWN subtree and restore the QEMU group +
-	// modes so the VM process can read them. The walk root is always `want`
-	// (derived from the peer uid above, never from the request), and it never
-	// follows a symlink out of the subtree.
-	if req.GetRegroup() {
-		if err := regroupSubtree(want, uid, gid); err != nil {
-			return nil, fmt.Errorf("failed to regroup %s: %w", want, err)
-		}
-	}
-
-	logging.Audit("storage root ensured", "path", want, "uid", uid, "group", groupName, "gid", gid, "regroup", req.GetRegroup())
+	logging.Audit("storage root ensured", "path", want, "uid", uid, "group", groupName, "gid", gid)
 	return &rpc.Empty{}, nil
 }
 
@@ -116,13 +107,8 @@ func (s *EgressServer) EnsureStorageRoot(_ context.Context, req *rpc.EnsureStora
 // it were a group member — files created beneath inherit the group but never
 // setgid (the kernel strips S_ISGID from a non-member's files), the owner is
 // never changed, and QEMU only reads disks the caller names in its own domain.
-// Regroup is refused: it chowns a whole subtree and is only used by `abox
-// migrate`, which targets the default root.
 func (s *EgressServer) ensureCallerOwnedStorageRoot(req *rpc.EnsureStorageRootReq) (*rpc.Empty, error) {
 	uid, path := s.allowedUID, req.GetPath()
-	if req.GetRegroup() {
-		return nil, fmt.Errorf("regroup is only permitted for the default storage root, not %q", path)
-	}
 	gid, groupName, err := resolveQEMUGroupGID()
 	if err != nil {
 		return nil, err
@@ -164,6 +150,29 @@ func ensureCallerOwnedRoot(path string, uid, gid int) error {
 	for _, sub := range sharedStorageSubdirs {
 		if err := ensureCallerOwnedSubdir(root, sub, uid, gid); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// ensureSharedSubdirs provisions sharedStorageSubdirs under the per-user
+// default root. The root lies under the root-owned shared parent, but it is
+// caller-owned and caller-writable, so its entries are caller-controlled: a
+// caller could rename a directory owned by someone else into place as
+// "instances" or "base". Each subdir is therefore resolved relative to the
+// root's fd (never by re-walking the path) and must already be owned by the
+// caller — or have just been created by the helper — before root chowns or
+// chmods it (see ensureCallerOwnedSubdir). Without that check root would hand
+// the foreign directory to the caller.
+func ensureSharedSubdirs(root string, uid, gid int) error {
+	dir, err := openDirNoFollow(unix.AT_FDCWD, root)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	for _, sub := range sharedStorageSubdirs {
+		if err := ensureCallerOwnedSubdir(dir, sub, uid, gid); err != nil {
+			return fmt.Errorf("failed to prepare %s: %w", filepath.Join(root, sub), err)
 		}
 	}
 	return nil
@@ -259,13 +268,6 @@ func checkTraversable(dir string, gid int, groupName string) error {
 	}
 }
 
-// diskFileName is the basename of the writable CoW disk (see config.Paths.Disk
-// in internal/config/config.go, kept in sync here for the same reason
-// libvirtImagesParent is: the helper avoids importing config). regroupFile uses
-// it to tell the writable disk apart from read-only sources (base image,
-// cidata.iso), which need a different group mode — see regroupFile.
-const diskFileName = "disk.qcow2"
-
 // sharedStorageSubdirs are the two subdirectories the unprivileged client
 // creates directly under the per-user storage root (see
 // config.GetPathsWithStorage's diskDir/BaseImages in internal/config/config.go:
@@ -282,101 +284,6 @@ const diskFileName = "disk.qcow2"
 // client creates underneath (e.g. "instances/<name>") inherits both
 // automatically at mkdir time — no further chmod is needed or safe.
 var sharedStorageSubdirs = []string{"instances", "base"}
-
-// regroupSubtree walks the caller's own storage subtree rooted at root and, for
-// every entry, chgrps it to gid and fixes its mode: directories get the setgid
-// storage-root mode (so future children inherit the group), files get the
-// group mode regroupFile assigns (the caller's owner bits are left intact). Runs
-// as root in the helper, so it MUST NOT escape the subtree: it opens root as an
-// os.Root (all subsequent operations are confined to
-// it and refuse to traverse a symlink out of it) and applies chown/chmod through
-// the root's path-confined methods. Symlinks are chowned in place (Lchown) and
-// never chmod'd/followed.
-//
-// os.Root confines symlink and ".." traversal, but a HARDLINK is a real
-// directory entry whose inode may also live outside the subtree — a chown/chmod
-// through it would modify that out-of-tree inode. Since the subtree is
-// caller-owned, an unprivileged caller could plant such a hardlink and turn this
-// root-run op into an arbitrary-file chgrp/chmod primitive. So every regular file
-// is opened O_NOFOLLOW and its link count checked via the fd; a file with
-// nlink>1 is refused (files abox creates are always nlink==1), and the
-// chown/chmod are applied through that same fd (no re-resolution, no TOCTOU).
-func regroupSubtree(root string, uid, gid int) error {
-	r, err := os.OpenRoot(root)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = r.Close() }()
-
-	// r.FS() resolves paths within the root and does not follow symlinks out of
-	// it, so the walk enumeration itself cannot escape the subtree.
-	return fs.WalkDir(r.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		// Never dereference a symlink: chown it in place (Lchown) but do not chmod
-		// (chmod would follow to the target, which may lie outside the subtree).
-		if d.Type()&fs.ModeSymlink != 0 {
-			return r.Lchown(rel, uid, gid)
-		}
-		if d.IsDir() {
-			if err := r.Chown(rel, uid, gid); err != nil {
-				return err
-			}
-			// Dirs: setgid 2750 so children keep inheriting the QEMU group.
-			// (Directories cannot have extra hard links, so no nlink guard here.)
-			return r.Chmod(rel, storageRootMode)
-		}
-		if d.Type().IsRegular() {
-			return regroupFile(r, rel, uid, gid)
-		}
-		// Other (fifo/socket): chown in place, no mode change.
-		return r.Chown(rel, uid, gid)
-	})
-}
-
-// regroupFile chgrps a single regular file to gid and adds the group mode the
-// QEMU process needs, operating through an O_NOFOLLOW fd so the nlink check and
-// the chown/chmod all act on the same inode with no path re-resolution. It
-// refuses a file with extra hard links (nlink>1) — see regroupSubtree for why.
-//
-// The group mode added depends on which file this is: the writable CoW disk
-// (basename diskFileName) needs group-READ+WRITE — libvirt's own pre-start
-// accessibility check runs before dynamic_ownership chowns the disk to the QEMU
-// user, evaluating the file's pre-chown owner/mode, so only the group bits are
-// available at that point and the writable layer needs W_OK (see diskFileMode
-// in internal/backend/libvirt/disk.go). Read-only sources (base image,
-// cidata.iso) only ever need group-read.
-func regroupFile(r *os.Root, rel string, uid, gid int) error {
-	f, err := r.OpenFile(rel, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		// Fail closed: without the link count we cannot rule out a hardlink to an
-		// out-of-subtree inode, and this runs as root. (Never happens on Linux.)
-		return fmt.Errorf("cannot determine link count of %s; refusing to regroup", rel)
-	}
-	if st.Nlink > 1 {
-		return fmt.Errorf("refusing to regroup file with extra hard links %s (nlink=%d): possible attempt to redirect chown/chmod outside the storage subtree", rel, st.Nlink)
-	}
-	if err := f.Chown(uid, gid); err != nil {
-		return err
-	}
-	groupMode := os.FileMode(0o040)
-	if filepath.Base(rel) == diskFileName {
-		groupMode = 0o060
-	}
-	// Preserve the owner bits, add the group mode; deny others.
-	return f.Chmod((fi.Mode().Perm() & 0o700) | groupMode)
-}
 
 // ensureDir creates dir with the given owner and mode if absent, and converges an
 // existing dir to them (idempotent). It is TOCTOU/symlink-safe: after Mkdir it

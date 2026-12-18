@@ -80,13 +80,16 @@ changelog:
   use: github
   filters:
     exclude:
-      - "^docs:"
-      - "^test:"
-      - "^chore:"
-      - "^ci:"
+      - '^docs(\([[:word:]]+\))?:'
+      - '^test(\([[:word:]]+\))?:'
+      - '^chore(\([[:word:]]+\))?:'
+      - '^ci(\([[:word:]]+\))?:'
       - Merge pull request
       - Merge branch
   groups:
+    - title: Breaking Changes
+      regexp: '^.*?\w+(\([[:word:]]+\))??!:.+$'
+      order: -1
     - title: Features
       regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
       order: 0
@@ -146,6 +149,7 @@ nfpms:
           - fuse3                  # fusermount / unmount
         recommends:
           - libvirt-daemon-system  # libvirtd + QEMU driver (via its own transitive Recommends)
+          - iproute2               # ip (doctor route check)
           - sshfs                  # mount command
           - pkexec                 # privilege escalation helper
           - bash-completion        # wires up shipped completions
@@ -162,6 +166,7 @@ nfpms:
         recommends:
           - libvirt-daemon-kvm     # libvirtd + QEMU/KVM driver (not the empty `libvirt` metapackage)
           - qemu-kvm               # VM emulator (arch-correct single name)
+          - iproute                # ip (doctor route check)
           - fuse-sshfs             # mount command (EPEL on RHEL; weak dep = won't block)
           - polkit                 # privilege escalation
           - bash-completion        # wires up shipped completions

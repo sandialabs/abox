@@ -60,7 +60,7 @@ allowed domains. Use --json or --jq for machine-readable output.`,
 }
 
 func runList(f *factory.Factory, exporter *cmdutil.Exporter, name string) error {
-	_, paths, err := instance.LoadRequired(name)
+	_, paths, err := instance.LoadAny(name)
 	if err != nil {
 		return err
 	}

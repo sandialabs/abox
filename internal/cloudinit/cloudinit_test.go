@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/sandialabs/abox/internal/validation"
 )
 
@@ -1216,4 +1218,39 @@ func (s *stubMonitorContributor) Contribute() (*Contribution, error) {
 		Runcmd:     runcmd,
 		ISOFiles:   isoFiles,
 	}, nil
+}
+
+func TestGenerateUserDataMergesBootcmd(t *testing.T) {
+	cfg := &Config{
+		Hostname:     "test-vm",
+		Username:     "ubuntu",
+		SSHPublicKey: testSSHPubKey,
+		Contributors: []Contributor{
+			&SSHHostKeyRepairContributor{},
+			&DNSContributor{Gateway: "10.10.10.1"},
+		},
+	}
+	data, err := GenerateUserData(cfg)
+	if err != nil {
+		t.Fatalf("GenerateUserData: %v", err)
+	}
+	if n := strings.Count(string(data), "\nbootcmd:"); n != 1 {
+		t.Fatalf("want exactly one bootcmd section, got %d:\n%s", n, data)
+	}
+
+	var doc struct {
+		Bootcmd []string `yaml:"bootcmd"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("user-data is not valid YAML: %v\n%s", err, data)
+	}
+	if len(doc.Bootcmd) != 2 {
+		t.Fatalf("want 2 bootcmd entries (host key repair + DNS), got %d: %q", len(doc.Bootcmd), doc.Bootcmd)
+	}
+	if doc.Bootcmd[0] != sshHostKeyRepairScript {
+		t.Errorf("host key repair entry did not round-trip through YAML:\ngot:\n%s\nwant:\n%s", doc.Bootcmd[0], sshHostKeyRepairScript)
+	}
+	if !strings.Contains(doc.Bootcmd[1], "DNS=10.10.10.1") {
+		t.Errorf("DNS entry missing gateway: %q", doc.Bootcmd[1])
+	}
 }

@@ -29,7 +29,7 @@ flowchart TB
             DNS[dnsfilter :5353]
             HTTP[httpfilter :8080]
         end
-        NET[abox-dev bridge]
+        NET[abx-… bridge]
         AL[Shared Allowlist]
     end
 
@@ -97,6 +97,8 @@ abox base pull ubuntu-24.04    # Or: abox base list  (to see all available image
 | [Provisioning](docs/provisioning.md) | Provision scripts and environment variables |
 | [VM Access](docs/vm-access.md) | SSH, file transfer, and port forwarding |
 | [Export/Import](docs/export-import.md) | Move instances between machines |
+| [Base Images](docs/base-images.md) | Base image catalog and custom images |
+| [Secrets](docs/secrets.md) | Injecting credentials without exposing them to the VM |
 | [Security Design](docs/security.md) | Defense-in-depth architecture |
 | [Filtering](docs/filtering.md) | DNS and HTTP proxy filtering |
 | [System Requirements](docs/requirements.md) | Dependencies and compatibility |

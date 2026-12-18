@@ -3,6 +3,7 @@ package cloudinit
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 
 	"github.com/sandialabs/abox/internal/validation"
 )
@@ -15,7 +16,7 @@ type DNSContributor struct {
 	Gateway string // Gateway IP address for DNS configuration
 }
 
-// Contribute returns the bootcmd section for DNS configuration.
+// Contribute returns the bootcmd entry for DNS configuration.
 // Returns nil when Gateway is empty (DNS not configured).
 func (c *DNSContributor) Contribute() (*Contribution, error) {
 	if c.Gateway == "" {
@@ -32,6 +33,6 @@ func (c *DNSContributor) Contribute() (*Contribution, error) {
 	}
 
 	return &Contribution{
-		Bootcmd: bootcmdContent,
+		Bootcmd: []string{strings.TrimRight(bootcmdContent, "\n")},
 	}, nil
 }

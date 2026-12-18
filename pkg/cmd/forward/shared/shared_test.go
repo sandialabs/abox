@@ -536,3 +536,30 @@ func TestUpdateForwardPID(t *testing.T) {
 		}
 	})
 }
+
+// TestProcessIsTunnel_RejectsForeignUID: another local user can run a process
+// whose argv is byte-for-byte an abox tunnel; abox must not adopt (and later
+// signal or skip restarting) it. Only the owner differs here.
+func TestProcessIsTunnel_RejectsForeignUID(t *testing.T) {
+	entry := ForwardEntry{HostPort: 18080, GuestPort: 80}
+	target := "abox@192.0.2.10"
+	argv := []string{"ssh", "-L", ForwardArg(entry), "-N", "-f", target}
+
+	prev := processInfoFn
+	t.Cleanup(func() { processInfoFn = prev })
+
+	processInfoFn = func(int) ([]string, int, error) { return argv, os.Getuid(), nil }
+	if !processIsTunnel(4242, entry, target) {
+		t.Fatal("own process with matching argv must match (fixture sanity)")
+	}
+
+	processInfoFn = func(int) ([]string, int, error) { return argv, os.Getuid() + 1, nil }
+	if processIsTunnel(4242, entry, target) {
+		t.Error("a look-alike tunnel owned by another uid was adopted")
+	}
+
+	processInfoFn = func(int) ([]string, int, error) { return nil, 0, os.ErrNotExist }
+	if processIsTunnel(4242, entry, target) {
+		t.Error("an unreadable process must not match")
+	}
+}

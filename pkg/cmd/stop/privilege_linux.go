@@ -4,12 +4,17 @@ package stop
 
 import "github.com/sandialabs/abox/pkg/cmd/factory"
 
-// configureStopPrivilege forces non-interactive privilege on Linux: teardown is
-// best-effort even on a TTY. Linux's escalation paths (setuid helper, root,
-// external helper via ABOX_PRIVILEGE_SOCKET, or an already-running helper) are all
-// non-interactive, so the egress flush still succeeds without a prompt; if none is
-// available it is skipped rather than blocking on a password. The VM is already
-// stopped, so any leftover iptables rules are inert and re-created on next start.
-func configureStopPrivilege(f *factory.Factory) {
-	f.SetNonInteractivePrivilege(true)
+// configureStopPrivilege gates privilege on the TTY on Linux, for the duration
+// of one stop (the returned func restores the previous setting, so a shared
+// Factory — e.g. restart's stop-then-start — is not left non-interactive).
+//
+// The non-interactive escalation paths (setuid helper, root, external helper via
+// ABOX_PRIVILEGE_SOCKET, or an already-running helper) flush the host iptables
+// rules silently. Users with only sudo/pkexec get a single prompt on an
+// interactive stop (acquired up front by PreauthorizeEgress), so rules are not
+// left behind. A non-TTY run (CI/scripts/pipes) stays best-effort and never
+// prompts: leftover rules on a stopped VM are inert and are flushed by the next
+// start or by remove.
+func configureStopPrivilege(f *factory.Factory) (restore func()) {
+	return f.PushNonInteractivePrivilegeFromTTY()
 }

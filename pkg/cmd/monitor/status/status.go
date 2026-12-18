@@ -227,13 +227,14 @@ func writeDaemonRunning(w io.Writer, state *monitorState, name string, resp *rpc
 		fmt.Fprintf(w, "Virtio socket: %s (missing)\n", state.paths.MonitorSocket)
 	}
 	fmt.Fprintf(w, "Monitor daemon: running\n")
-	switch {
-	case resp.Connected == nil:
+	conn := monitor.ConnectionState(resp)
+	switch conn {
+	case monitor.ConnUnknown:
 		// Daemon predates the connected field (started by an older abox).
 		fmt.Fprintf(w, "  Virtio connection: unknown (daemon predates this abox version; restart the instance to upgrade it)\n")
-	case *resp.Connected:
+	case monitor.ConnConnected:
 		fmt.Fprintf(w, "  Virtio connection: connected\n")
-	default:
+	case monitor.ConnDisconnected:
 		fmt.Fprintf(w, "  Virtio connection: NOT connected\n")
 		if resp.LastConnectError != "" {
 			fmt.Fprintf(w, "  Last connect error: %s\n", resp.LastConnectError)
@@ -246,7 +247,7 @@ func writeDaemonRunning(w io.Writer, state *monitorState, name string, resp *rpc
 
 	// If daemon is running but no events have been logged, provide hints
 	if resp.EventsLogged == 0 && state.vmRunning {
-		if resp.Connected != nil && !*resp.Connected {
+		if conn == monitor.ConnDisconnected {
 			fmt.Fprintf(w, "\n  The daemon cannot read from the virtio-serial socket. Check the service log:\n")
 			fmt.Fprintf(w, "    abox monitor logs %s --service\n", name)
 		} else {

@@ -77,11 +77,6 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 		return err
 	}
 
-	// Legacy root-owned storage can't be managed unprivileged; require migration.
-	if err := instance.RequireMigrated(inst, paths); err != nil {
-		return err
-	}
-
 	// Get the backend for this instance
 	be, err := opts.Factory.BackendFor(name)
 	if err != nil {
@@ -89,6 +84,11 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 	}
 
 	w := opts.out()
+	// Security-relevant warnings (re-opened reverse forwards / allow_other
+	// mounts, skipped egress re-assert, inaccessible monitor socket, fail-closed
+	// stop) go to ErrOut: under `abox up` the progress writer's log panel is
+	// hidden on success, while ErrOut feeds the always-visible warning panel.
+	errOut := opts.Factory.IO.ErrOut
 
 	// A paused VM (e.g. QEMU's I/O-error pause when the host disk fills up) is
 	// still active: resume it instead of attempting a fresh boot, which would
@@ -97,7 +97,7 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 	// VM can be neither booted nor resumed.
 	switch backend.EffectiveState(be.VM(), name) { //nolint:exhaustive // other states fall through to the boot path below
 	case backend.VMStatePaused:
-		return startPausedVM(ctx, w, be, name, inst, paths, opts.Brief)
+		return startPausedVM(ctx, w, errOut, be, name, inst, paths, opts.Brief)
 	case backend.VMStateShutdown:
 		return &cmdutil.ErrHint{
 			Err:  fmt.Errorf("instance %q is still shutting down", name),
@@ -106,23 +106,7 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 	}
 
 	if be.VM().IsRunning(name) {
-		return startRunningVM(w, be, name, inst, paths, opts.Brief)
-	}
-
-	// Instances created by an older abox still have host-global object names
-	// derived from the instance name alone, which collide with another user's
-	// same-named instance on a shared host. Renaming needs no privileges and only
-	// requires a stopped VM — exactly the state here — so upgrade transparently:
-	// tear down the old-named objects and record the per-user bridge; the normal
-	// start below recreates everything under the per-user names.
-	if up, ok := be.(backend.ResourceNameUpgrader); ok {
-		upgraded, err := upgradeResourceNamesLocked(ctx, up, inst, paths)
-		if err != nil {
-			return fmt.Errorf("failed to upgrade %q to per-user resource names: %w", name, err)
-		}
-		if upgraded && !opts.Brief {
-			fmt.Fprintf(w, "Upgraded %q to per-user resource names.\n", name)
-		}
+		return startRunningVM(w, errOut, be, name, inst, paths, opts.Brief)
 	}
 
 	if err := ensureNetwork(ctx, w, be, inst, paths); err != nil {
@@ -133,7 +117,7 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 		return err
 	}
 
-	if err := startVMAndApplyFilter(ctx, w, be, name, inst, paths); err != nil {
+	if err := startVMAndApplyFilter(ctx, w, errOut, be, name, inst, paths); err != nil {
 		return err
 	}
 
@@ -143,9 +127,9 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 	// stop. Only when the guest is reachable: sshfs/ssh against an unreachable
 	// guest would hang. All failures are warnings; the start itself succeeded.
 	if ready {
-		reconcileUserResourcesFn(w, inst, paths, true)
+		reconcileUserResourcesFn(w, errOut, inst, paths, true)
 	} else {
-		warnSkippedReconcile(w, paths)
+		warnSkippedReconcile(errOut, paths)
 	}
 
 	if !opts.Brief {
@@ -162,20 +146,6 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 	)
 
 	return nil
-}
-
-// upgradeResourceNamesLocked runs the resource-name upgrade under the data-dir
-// lock: it tears down shared libvirt state and commits a config.Save, the same
-// mutate-shared-state-then-save sequence create/remove/ensureNetwork serialize
-// with this lock — unserialized, two concurrent starts of the same legacy
-// instance could interleave (one tearing down what the other is mid-verifying)
-// and the commit could clobber a concurrent subnet re-allocation save.
-func upgradeResourceNamesLocked(ctx context.Context, up backend.ResourceNameUpgrader, inst *config.Instance, paths *config.Paths) (bool, error) {
-	if err := config.AcquireLock(); err != nil {
-		return false, fmt.Errorf("failed to acquire lock: %w", err)
-	}
-	defer func() { _ = config.ReleaseLock() }()
-	return up.UpgradeResourceNames(ctx, inst, paths)
 }
 
 // ensureNetwork ensures the instance's network exists and is active.
@@ -239,30 +209,79 @@ var reconcileUserResourcesFn = reconcileUserResources
 // get filtering back (each start* call is a no-op when its daemon is alive).
 // User mounts/forwards can likewise die independently (sshfs or ssh killed);
 // re-establish any that are gone. Warn-only.
-func startRunningVM(w io.Writer, be backend.Backend, name string, inst *config.Instance, paths *config.Paths, brief bool) error {
+func startRunningVM(w, errOut io.Writer, be backend.Backend, name string, inst *config.Instance, paths *config.Paths, brief bool) error {
 	fmt.Fprintf(w, "Instance %q is already running.\n", name)
-	if err := recoverDaemons(w, be, name, inst, paths, brief); err != nil {
+	if err := recoverDaemons(w, errOut, be, name, inst, paths, brief); err != nil {
 		return err
 	}
-	reconcileUserResourcesFn(w, inst, paths, false)
+	reconcileUserResourcesFn(w, errOut, inst, paths, false)
 	return nil
 }
 
 // startPausedVM resumes a paused VM and brings everything that may have died
-// during the pause back: the filter/monitor daemons, and the user's mounts and
-// port forwards (sshfs and ssh tunnels often drop while the guest is
-// unresponsive). The guest kernel never rebooted, so forwards are reconciled
-// as on an already-running VM (freshBoot=false).
-func startPausedVM(ctx context.Context, w io.Writer, be backend.Backend, name string, inst *config.Instance, paths *config.Paths, brief bool) error {
+// during the pause back: the filter/monitor daemons, host egress enforcement,
+// and the user's mounts and port forwards (sshfs and ssh tunnels often drop
+// while the guest is unresponsive). The guest kernel never rebooted, so forwards
+// are reconciled as on an already-running VM (freshBoot=false).
+//
+// Fail closed: daemons and egress enforcement are restored while the guest is
+// still paused. If that pre-resume restore fails, the guest is resumed only
+// when the host-side rules it was paused with are positively verified still in
+// force by an authoritative check (pausedEgressIntact); the restore is then
+// retried once on the running VM (e.g. for a backend that cannot bind the
+// nwfilter to a paused domain), and the VM is force-stopped if the retry also
+// fails. If enforcement cannot be verified, the guest stays paused.
+func startPausedVM(ctx context.Context, w, errOut io.Writer, be backend.Backend, name string, inst *config.Instance, paths *config.Paths, brief bool) error {
+	preErr := recoverDaemons(w, errOut, be, name, inst, paths, brief)
+	if preErr != nil && (paths.RuntimeDirErr != nil || !pausedEgressIntact(ctx, be, inst)) {
+		// Nothing a resume could fix, or nothing proves the guest would run
+		// filtered: keep it paused.
+		return &cmdutil.ErrHint{
+			Err:  fmt.Errorf("instance %q left paused: could not restore its filters: %w", name, preErr),
+			Hint: "Fix the error above and run `abox start " + name + "` again, or `abox stop --force " + name + "`",
+		}
+	}
+
 	if err := resumePausedVM(ctx, w, be, name); err != nil {
+		if preErr != nil {
+			return fmt.Errorf("%w (also: %w)", err, preErr)
+		}
 		return err
 	}
-	if err := recoverDaemons(w, be, name, inst, paths, brief); err != nil {
-		return err
+
+	if preErr != nil {
+		logging.Warn("pre-resume recovery failed with host egress rules verified intact; resumed and retrying", "instance", name, "error", preErr)
+		logging.AuditInstance(name, logging.ActionInstanceStart, "resumed_before_restore", true)
+		if err := recoverDaemons(w, errOut, be, name, inst, paths, brief); err != nil {
+			failClosedStopVM(ctx, w, errOut, be, name)
+			return err
+		}
 	}
-	reconcileUserResourcesFn(w, inst, paths, false)
+
+	reconcileUserResourcesFn(w, errOut, inst, paths, false)
 	logging.AuditInstance(name, logging.ActionInstanceStart, "resumed", true)
 	return nil
+}
+
+// pausedEgressIntact reports whether the host-side egress rules of a paused
+// instance are positively verified to still be in force, which is the only
+// condition under which startPausedVM may resume the guest after a failed
+// pre-resume restore. Fails closed: no egress controller, a verify error, a
+// negative result, or a marker-only (non-authoritative) check all report false.
+func pausedEgressIntact(ctx context.Context, be backend.Backend, inst *config.Instance) bool {
+	ec := be.EgressController()
+	if ec == nil {
+		return false
+	}
+	if ea, ok := ec.(backend.EnforcementAuthority); ok && !ea.EnforcementIsAuthoritative() {
+		return false
+	}
+	enforced, err := ec.VerifyEnforced(ctx, inst)
+	if err != nil {
+		logging.Warn("could not verify egress enforcement of paused instance; keeping it paused", "instance", inst.Name, "error", err)
+		return false
+	}
+	return enforced
 }
 
 // resumeRecheckDelay is how long resumePausedVM waits before re-checking the
@@ -316,7 +335,7 @@ func resumePausedVM(ctx context.Context, w io.Writer, be backend.Backend, name s
 // (host firewall reload/reboot), silently bypassing the DNS allowlist. So we
 // re-assert it here via ApplyFiltered (Define+Apply are idempotent and no-op
 // when the rule set is already in force).
-func recoverDaemons(w io.Writer, be backend.Backend, name string, inst *config.Instance, paths *config.Paths, brief bool) error {
+func recoverDaemons(w, errOut io.Writer, be backend.Backend, name string, inst *config.Instance, paths *config.Paths, brief bool) error {
 	// Same gate as startFilters: recovery re-binds the same sockets.
 	if paths.RuntimeDirErr != nil {
 		return paths.RuntimeDirErr
@@ -333,24 +352,13 @@ func recoverDaemons(w io.Writer, be backend.Backend, name string, inst *config.I
 		}
 	}
 	// Re-assert host egress rules (only for backends that enforce egress).
-	// On a backend with per-user resource names (the ResourceNameUpgrader gate,
-	// mirroring runStart's upgrade block), a legacy-named instance can't: the
-	// privilege helper refuses to install rules on a bridge whose ownership it
-	// cannot verify, and the name upgrade that would fix that needs a stopped VM
-	// — which this one, by definition, isn't. Skip with guidance rather than
-	// failing the whole start: the daemons above are recovered either way, and
-	// existing rules are left untouched. (The single-user macOS/vmware backends
-	// keep legacy names deliberately and are not gated.)
 	if be.EgressController() != nil {
-		if _, perUser := be.(backend.ResourceNameUpgrader); perUser && !inst.UsesCurrentNames() {
-			fmt.Fprintf(w, "WARNING: %q still uses legacy resource names; host egress rules were not re-asserted.\n"+
-				"Run `abox stop %s && abox start %s` to upgrade it and restore enforcement.\n", name, name, name)
-		} else if err := applyFilteredFn(w, name, be, brief); err != nil {
+		if err := applyFilteredFn(w, name, be, brief); err != nil {
 			return fmt.Errorf("failed to re-assert egress enforcement: %w", err)
 		}
 	}
 	if inst.Monitor.Enabled {
-		warnIfMonitorSocketInaccessible(w, paths)
+		warnIfMonitorSocketInaccessible(errOut, paths)
 	}
 	return nil
 }
@@ -390,7 +398,7 @@ func startFilters(ctx context.Context, w io.Writer, f *factory.Factory, be backe
 
 // startVMAndApplyFilter starts the monitor daemon (if enabled), boots the VM,
 // and applies the nwfilter to enforce traffic rules.
-func startVMAndApplyFilter(ctx context.Context, w io.Writer, be backend.Backend, name string, inst *config.Instance, paths *config.Paths) error {
+func startVMAndApplyFilter(ctx context.Context, w, errOut io.Writer, be backend.Backend, name string, inst *config.Instance, paths *config.Paths) error {
 	// Start monitor daemon (if enabled)
 	if inst.Monitor.Enabled {
 		fmt.Fprintln(w, "Starting monitor daemon...")
@@ -422,7 +430,7 @@ func startVMAndApplyFilter(ctx context.Context, w io.Writer, be backend.Backend,
 	if ec := be.EgressController(); ec != nil {
 		fmt.Fprintln(w, "Applying network filter...")
 		if err := ec.Apply(ctx, inst); err != nil {
-			failClosedStopVM(ctx, w, be, name)
+			failClosedStopVM(ctx, w, errOut, be, name)
 			return fmt.Errorf("failed to apply egress policy: %w", err)
 		}
 	}
@@ -430,7 +438,7 @@ func startVMAndApplyFilter(ctx context.Context, w io.Writer, be backend.Backend,
 	// Heads-up if the (now VM-created) monitor socket is not group-accessible, so
 	// the user isn't left with silent zero-event monitoring. No-op off Linux.
 	if inst.Monitor.Enabled {
-		warnIfMonitorSocketInaccessible(w, paths)
+		warnIfMonitorSocketInaccessible(errOut, paths)
 	}
 
 	return nil
@@ -443,11 +451,11 @@ func startVMAndApplyFilter(ctx context.Context, w io.Writer, be backend.Backend,
 // monitor daemons spawned earlier in the start flow are left running — they are
 // inert without a VM to filter, and `abox stop <name>` reaps them; killing them
 // here would add failure modes without closing the security gap.
-func failClosedStopVM(ctx context.Context, w io.Writer, be backend.Backend, name string) {
+func failClosedStopVM(ctx context.Context, w, errOut io.Writer, be backend.Backend, name string) {
 	fmt.Fprintln(w, "Stopping VM to keep the sandbox closed...")
 	if err := be.VM().ForceStop(ctx, name); err != nil {
 		logging.Warn("failed to stop VM after egress setup failed; instance may be running without traffic filtering", "instance", name, "error", err)
-		fmt.Fprintf(w, "Warning: could not stop VM %q (%v); run `abox stop %s` to ensure it is not running unfiltered\n", name, err, name)
+		fmt.Fprintf(errOut, "WARNING: could not stop VM %q (%v); run `abox stop %s` to ensure it is not running unfiltered\n", name, err, name)
 	}
 }
 
@@ -659,18 +667,28 @@ func generateCloudInit(ctx context.Context, w io.Writer, be backend.Backend, ins
 		}
 	}
 
-	contributors := []cloudinit.Contributor{
-		&cloudinit.DNSContributor{Gateway: inst.Gateway},
-		&cloudinit.TimesyncContributor{},
-		&cloudinit.ProxyContributor{Gateway: inst.Gateway, HTTPPort: inst.HTTP.Port, CACert: caCert},
-		monitorContributor,
-	}
-
-	if err := cloudinit.GenerateAndInstall(inst, paths, contributors); err != nil {
+	if err := cloudinit.GenerateAndInstall(inst, paths, cloudInitContributors(inst, caCert, monitorContributor)); err != nil {
 		return fmt.Errorf("failed to generate cloud-init ISO: %w", err)
 	}
 
 	return nil
+}
+
+// cloudInitContributors lists the cloud-init contributors in the order their
+// bootcmd/runcmd entries run. RootFSWritebackContributor must stay first so its
+// runcmd flushes a just-grown XFS root before anything else runs, and
+// FinalSyncContributor last so every first-boot write is durable before
+// cloud-init reports done (see their docs).
+func cloudInitContributors(inst *config.Instance, caCert string, monitorContributor cloudinit.Contributor) []cloudinit.Contributor {
+	return []cloudinit.Contributor{
+		&cloudinit.RootFSWritebackContributor{},
+		&cloudinit.SSHHostKeyRepairContributor{},
+		&cloudinit.DNSContributor{Gateway: inst.Gateway},
+		&cloudinit.TimesyncContributor{},
+		&cloudinit.ProxyContributor{Gateway: inst.Gateway, HTTPPort: inst.HTTP.Port, CACert: caCert},
+		monitorContributor,
+		&cloudinit.FinalSyncContributor{},
+	}
 }
 
 // prepareTetragon fetches and caches the Tetragon release tarball for cloud-init.

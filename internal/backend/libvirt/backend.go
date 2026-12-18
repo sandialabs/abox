@@ -168,9 +168,8 @@ func (b *Backend) DryRun(inst *config.Instance, paths *config.Paths, w io.Writer
 // libvirt namespaces are host-global (shared by every user of qemu:///system),
 // so names are per-user: domain "abox-<uid>-<name>", bridge "abx-<hash(uid/name)>".
 // Callers are create/import, which record the returned bridge in the instance
-// config; existing instances resolve their names from that record instead (see
-// names.go), because an instance created by an older abox may still live under
-// the legacy name-only scheme until its next start upgrades it.
+// config. Instances created by abox v0.10 and earlier used name-only names; they
+// are refused (see config.Instance.IsPreV011) rather than upgraded.
 func (b *Backend) ResourceNames(instanceName string) backend.ResourceNames {
 	return backend.ResourceNames{
 		Instance: instanceName,

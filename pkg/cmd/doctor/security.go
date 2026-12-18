@@ -71,10 +71,13 @@ func egressEnforcedResult(instName string, enforced bool, err error, authoritati
 		result.Hint = errHintOf(err)
 	case enforced && !authoritative:
 		// The controller reports VerifyEnforced from a best-effort applied-marker,
-		// not a live kernel query (macOS pf). Don't conflate it with the
-		// kernel-verified "active" the Linux iptables path emits.
-		result.Passed = true
+		// not a live kernel query (macOS pf). The marker survives `pfctl -d` and
+		// `pfctl -F all`, so it is not evidence enforcement is in force: grade it
+		// a warning, never a pass, so doctor does not report healthy while pf
+		// may be off.
+		result.Warn = true
 		result.Details = "abox marker present; live pf state not verified"
+		result.Hint = "confirm pf is enabled and the instance anchor is loaded: sudo pfctl -s info | head -1; sudo pfctl -a abox -sA"
 	case enforced:
 		result.Passed = true
 		result.Details = dnsRedirectMechanism + " active"

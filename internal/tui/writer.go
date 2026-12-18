@@ -33,13 +33,10 @@ func (w *ProgressWriter) Write(p []byte) (int, error) {
 	w.buf = append(w.buf, p...)
 
 	for {
-		idx := bytes.IndexByte(w.buf, '\n')
-		if idx < 0 {
+		line, ok := nextLine(&w.buf)
+		if !ok {
 			break
 		}
-		line := string(w.buf[:idx])
-		w.buf = w.buf[idx+1:]
-
 		if line != "" {
 			w.program.Send(ProgressMsg{Line: line})
 		}
@@ -86,13 +83,10 @@ func (w *WarnWriter) Write(p []byte) (int, error) {
 	w.buf = append(w.buf, p...)
 
 	for {
-		idx := bytes.IndexByte(w.buf, '\n')
-		if idx < 0 {
+		line, ok := nextLine(&w.buf)
+		if !ok {
 			break
 		}
-		line := string(w.buf[:idx])
-		w.buf = w.buf[idx+1:]
-
 		if line != "" {
 			w.program.Send(WarnMsg{Line: line})
 		}
@@ -111,4 +105,27 @@ func (w *WarnWriter) Flush() {
 		w.buf = nil
 		w.program.Send(WarnMsg{Line: line})
 	}
+}
+
+// maxPendingLine caps how much un-terminated output a writer buffers: a
+// process (e.g. a guest provisioning script) that never emits a newline must
+// not grow host memory without bound, so a longer run is split into lines.
+const maxPendingLine = 64 << 10
+
+// nextLine pops the next complete line from buf, or a maxPendingLine chunk of
+// an over-long unterminated one. Lines are NOT sanitized here: abox's own
+// output carries intentional color codes. Writers of untrusted guest output
+// sanitize at the source (see pkg/cmd/provision).
+func nextLine(buf *[]byte) (string, bool) {
+	b := *buf
+	idx := bytes.IndexByte(b, '\n')
+	switch {
+	case idx >= 0:
+		*buf = b[idx+1:]
+		return string(b[:idx]), true
+	case len(b) >= maxPendingLine:
+		*buf = b[maxPendingLine:]
+		return string(b[:maxPendingLine]), true
+	}
+	return "", false
 }

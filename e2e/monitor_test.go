@@ -91,7 +91,7 @@ func TestMonitorWorkflow(t *testing.T) {
 		}
 
 		// Verify cloud-init log does NOT contain curl download (ISO piggyback was used)
-		sshResult = ti.ssh("grep", "-c", "curl.*tetragon", "/var/log/cloud-init-output.log")
+		sshResult = ti.ssh("sudo", "grep", "-c", "curl.*tetragon", "/var/log/cloud-init-output.log")
 		// grep returns exit code 1 if no match, which is what we want
 		if sshResult.Success() {
 			count := strings.TrimSpace(sshResult.Stdout)
@@ -102,7 +102,7 @@ func TestMonitorWorkflow(t *testing.T) {
 		}
 
 		// Verify cloud-init log contains ISO mount (ISO piggyback was used)
-		sshResult = ti.ssh("grep", "-c", "mount.*cidata", "/var/log/cloud-init-output.log")
+		sshResult = ti.ssh("sudo", "grep", "-c", "mount.*cidata", "/var/log/cloud-init-output.log")
 		if !sshResult.Success() || strings.TrimSpace(sshResult.Stdout) == "0" {
 			t.Log("Note: ISO mount not detected in cloud-init log (may have used network download)")
 		}
@@ -251,6 +251,16 @@ func TestMonitorEventTypes(t *testing.T) {
 			dumpMonitorDiagnostics(t, env, ti)
 			t.Fatalf("monitor daemon never connected to the virtio-serial socket; status:\n%s%s",
 				r.Stdout, r.Stderr)
+		}
+
+		// "tetragon active" and "daemon connected" don't mean events are
+		// flowing: Tetragon keeps loading its kprobe policies (and the guest
+		// agent keeps waiting on `tetra status`) after systemd reports active,
+		// and on slow images (almalinux-8) every trigger used to fire into that
+		// gap. Re-touch a warm-up file until its event reaches the host log.
+		if !waitForMonitorPipeline(env, ti, name, 120*time.Second) {
+			dumpMonitorDiagnostics(t, env, ti)
+			t.Fatal("monitor pipeline never delivered a warm-up event to the host log within 120s")
 		}
 
 		// Probe for optional tools
@@ -676,4 +686,24 @@ func dumpMonitorDiagnostics(t *testing.T, env *testEnv, ti *testInstance) {
 	t.Log("=== Tetragon tracing policies ===")
 	r2 = ti.ssh("sudo", "ls", "-la", "/etc/tetragon/tetragon.tp.d/")
 	t.Log(r2.Stdout)
+}
+
+// waitForMonitorPipeline touches a warm-up file in the guest every few seconds
+// until its file event shows up in the host monitor log, proving the whole
+// Tetragon -> agent -> virtio-serial -> daemon path is live.
+func waitForMonitorPipeline(env *testEnv, ti *testInstance, name string, timeout time.Duration) bool {
+	const warmup = "/tmp/abox-sentinel-warmup"
+	query := fmt.Sprintf(`select(.type == "file" and .path == %q)`, warmup)
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); {
+		if r := ti.ssh("touch", warmup); !r.Success() {
+			ti.t.Logf("warm-up touch failed: %s%s", r.Stdout, r.Stderr)
+		}
+		for i := 0; i < 3; i++ {
+			if len(monitorQuery(env, name, query)) > 0 {
+				return true
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	return false
 }

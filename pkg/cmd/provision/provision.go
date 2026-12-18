@@ -108,7 +108,10 @@ func runProvision(opts *Options, name string) error {
 
 	// Note: SSH user is validated at config load time
 	sshUser := inst.GetUser()
-	w := opts.Factory.IO.Out
+	// Provision output comes from the untrusted guest: strip terminal control
+	// sequences before it reaches the operator's console (or the up TUI). The
+	// on-disk provision log below stays byte-faithful.
+	var w io.Writer = logutil.NewSanitizingWriter(opts.Factory.IO.Out)
 
 	// Tee all provision output to logs/provision.log so failures can be
 	// inspected after the TUI (or terminal scrollback) is gone.

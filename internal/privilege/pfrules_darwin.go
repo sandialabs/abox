@@ -21,7 +21,7 @@ const (
 
 // PF instance-rule validation.
 //
-// LoadAnchor feeds caller-supplied text to `pfctl -a abox/<name> -f -` (STDIN)
+// LoadAnchor feeds caller-supplied text to `pfctl -a abox/u<uid>_<name> -f -` (STDIN)
 // as root. The anchor namespaces *where* the rules live, not *what* they match:
 // a token-holding caller could otherwise load arbitrary pf text (e.g. an `rdr`
 // rule hijacking host traffic, or a nested `anchor`/`load anchor`/`include`

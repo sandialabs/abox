@@ -105,7 +105,7 @@ monitor:
 | `disk` | string | "20G" | Disk size (e.g., "20G", "50G", "100G") |
 | `base` | string | "ubuntu-24.04" | Base image to use. Run `abox base list` for available images; see [Base Images](base-images.md) to create a custom base |
 | `user` | string | (auto-detected from base image) | SSH username for connecting to the VM |
-| `subnet` | string | (auto) | Custom /24 subnet (e.g., "10.10.20.0/24"). If not specified, automatically allocated from 10.10.x.0/24 |
+| `subnet` | string | (auto) | Custom /24 subnet (e.g., "10.10.20.0/24"). Must lie in private space: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, or 100.64.0.0/10 (the host routes this /24 to the guest, so public or reserved ranges are refused). Setting it triggers the [trust prompt](#trusting-a-repositorys-abox-yaml). If not specified, automatically allocated from 10.10.x.0/24 |
 | `provision` | []string | [] | List of shell script paths to run during initial setup |
 | `overlay` | string | "" | Directory to copy into the VM at /tmp/abox/overlay during provisioning |
 | `allowlist` | []string | [] | Domain allowlist entries (shared by DNS and HTTP filters) |
@@ -212,8 +212,9 @@ A repository-supplied `abox.yaml` is a wider trust surface than your own shell:
 it can replace the hardened VM template, copy absolute host paths into the guest,
 re-open SSRF-blocked ranges (`http.allow_private_targets`), disable TLS inspection
 (`http.mitm: false`), widen the proxy port allowlist (`http.allowed_ports`), bind
-host-side secrets into outbound requests (`http.secret_injections`), or redirect
-the guest's resolver (`dns.upstream`).
+host-side secrets into outbound requests (`http.secret_injections`), redirect
+the guest's resolver (`dns.upstream`), or choose which host-routed range becomes
+the guest network (`subnet`).
 
 The first time `abox up` / `abox create --from-file` runs against an `abox.yaml`
 that sets any of those, abox prints a summary of the security-relevant settings
@@ -281,7 +282,9 @@ WARNING: abox.yaml differs from instance "dev"; abox up does not apply these to 
 ```
 
 Resource fields (`cpus`, `memory`, `disk`, `dns.upstream`) can be applied with
-`abox config edit` followed by `abox restart`. Filter and monitor settings take
+`abox config edit` followed by `abox restart`. On libvirt, `subnet` can be applied
+to a stopped instance with `abox config edit --subnet` and then `abox start`; other
+backends must recreate the instance. Filter and monitor settings take
 effect only on a fresh instance, so applying them means recreating it
 (`abox down --remove` then `abox up`). The instance still starts either way; the
 warning is informational.

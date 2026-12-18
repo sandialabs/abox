@@ -163,7 +163,7 @@ func TestReconcileUserResources_Mounts(t *testing.T) {
 			)
 
 			var buf bytes.Buffer
-			reconcileUserResources(&buf, inst, paths, false)
+			reconcileUserResources(&buf, &buf, inst, paths, false)
 
 			if got := len(calls.unmounted) > 0; got != tt.wantUnmount {
 				t.Errorf("unmount called = %v, want %v", got, tt.wantUnmount)
@@ -240,7 +240,7 @@ func TestReconcileUserResources_Forwards(t *testing.T) {
 			)
 
 			var buf bytes.Buffer
-			reconcileUserResources(&buf, inst, paths, false)
+			reconcileUserResources(&buf, &buf, inst, paths, false)
 
 			if got := len(calls.tunneled) > 0; got != tt.wantTunnel {
 				t.Errorf("StartTunnel called = %v, want %v", got, tt.wantTunnel)
@@ -303,7 +303,7 @@ func TestReconcileUserResources_FailureContinues(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	reconcileUserResources(&buf, inst, paths, false)
+	reconcileUserResources(&buf, &buf, inst, paths, false)
 
 	if len(calls.mounted) != 2 {
 		t.Errorf("expected both mounts attempted, got %d", len(calls.mounted))
@@ -339,7 +339,7 @@ func TestReconcileForwards_FreshBootReplacesLiveTunnel(t *testing.T) {
 	)
 
 	var buf bytes.Buffer
-	reconcileUserResources(&buf, inst, paths, true)
+	reconcileUserResources(&buf, &buf, inst, paths, true)
 
 	if len(calls.terminated) != 1 || calls.terminated[0] != 1111 {
 		t.Errorf("terminated = %v, want [1111]", calls.terminated)
@@ -368,12 +368,63 @@ func TestReconcileForwards_LookupErrorSkips(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	reconcileUserResources(&buf, inst, paths, true)
+	reconcileUserResources(&buf, &buf, inst, paths, true)
 
 	if len(calls.tunneled) != 0 {
 		t.Errorf("StartTunnel called %v; want no call on lookup error", calls.tunneled)
 	}
 	if !strings.Contains(buf.String(), "Warning: could not check forward") {
 		t.Errorf("expected a lookup warning, got:\n%s", buf.String())
+	}
+}
+
+// TestReconcileUserResources_SecurityWarningsOnErrOut: the re-opened
+// allow_other mount and reverse forward warnings must land on errOut (the
+// always-visible warning panel under `abox up`), not on the progress writer,
+// whose log panel is hidden after a successful run.
+func TestReconcileUserResources_SecurityWarningsOnErrOut(t *testing.T) {
+	dir := t.TempDir()
+	local := filepath.Join(dir, "mnt")
+	if err := mountshared.AddMountRecord(dir, mountshared.MountEntry{
+		LocalPath: local, RemotePath: "/home/dev", AllowOther: true,
+	}); err != nil {
+		t.Fatalf("AddMountRecord: %v", err)
+	}
+	if err := fwdshared.AddForward(dir, fwdshared.ForwardEntry{
+		HostPort: 9090, GuestPort: 90, PID: 2222, Reverse: true,
+	}); err != nil {
+		t.Fatalf("AddForward: %v", err)
+	}
+	inst := &config.Instance{Name: "fcvm", IPAddress: "192.168.77.2"}
+	paths := &config.Paths{Instance: dir, LogsDir: filepath.Join(dir, "logs")}
+
+	var c reconcileCalls
+	stubReconcileSeams(t, &c,
+		func(string) (mountutil.MountState, error) { return mountutil.StateNotMounted, nil },
+		nil, nil,
+		func(string, string, fwdshared.ForwardEntry) (int, bool) { return 0, false },
+		3333, nil)
+
+	var out, errOut bytes.Buffer
+	reconcileUserResources(&out, &errOut, inst, paths, false)
+
+	for _, want := range []string{"re-opened allow_other mount", "re-opened reverse forward"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Errorf("errOut missing %q; got:\n%s", want, errOut.String())
+		}
+		if strings.Contains(out.String(), want) {
+			t.Errorf("%q leaked onto the progress writer:\n%s", want, out.String())
+		}
+	}
+}
+
+// TestWarnSkippedReconcile_WritesGivenWriter pins that the skipped-reconcile
+// warning is written to the writer runStart passes (ErrOut).
+func TestWarnSkippedReconcile_WritesGivenWriter(t *testing.T) {
+	_, paths, _ := reconcileEnv(t)
+	var errOut bytes.Buffer
+	warnSkippedReconcile(&errOut, paths)
+	if !strings.Contains(errOut.String(), "skipping re-establishment") {
+		t.Errorf("expected the skipped-reconcile warning, got: %q", errOut.String())
 	}
 }

@@ -22,18 +22,17 @@ func NewStorageEnforcer(priv rpc.EgressClient) backend.StorageEnforcer {
 }
 
 // EnsureStorageRoot provisions the caller's per-user disk storage root
-// (idempotent). When regroup is set, the helper also restores the QEMU group +
-// modes across the caller's own subtree (used by `abox migrate`).
-func (e *storageEnforcer) EnsureStorageRoot(ctx context.Context, path string, regroup bool) error {
-	logging.Debug("ensuring storage root", "path", path, "regroup", regroup)
+// (idempotent).
+func (e *storageEnforcer) EnsureStorageRoot(ctx context.Context, path string) error {
+	logging.Debug("ensuring storage root", "path", path)
 
 	cctx, cancel := context.WithTimeout(ctx, timeout.Default)
 	defer cancel()
 
-	if _, err := e.priv.EnsureStorageRoot(cctx, &rpc.EnsureStorageRootReq{Path: path, Regroup: regroup}); err != nil {
+	if _, err := e.priv.EnsureStorageRoot(cctx, &rpc.EnsureStorageRootReq{Path: path}); err != nil {
 		return err
 	}
 
-	logging.Audit("storage root ensured", "path", path, "regroup", regroup)
+	logging.Audit("storage root ensured", "path", path)
 	return nil
 }

@@ -27,11 +27,21 @@ jobs:
           check-latest: true
           cache-dependency-path: go.sum
 
+      # Hand-written upgrade notes for this tag, if any, go above the generated
+      # changelog (docs/releases/<tag>.md).
+      - name: Release notes header
+        id: notes
+        run: |
+          f="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ -f "$f" ]; then
+            echo "args=--release-header=$f" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
           version: latest
-          args: release --clean
+          args: release --clean ${{ steps.notes.outputs.args }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}

@@ -62,6 +62,7 @@ const (
 	depIptables    = "iptables"
 	depFusermount  = "fusermount"
 	depTCPdump     = "tcpdump"
+	depIP          = "ip"
 )
 
 var dependencies = []dependency{
@@ -119,14 +120,14 @@ var dependencies = []dependency{
 	{
 		name:      depPkexec,
 		required:  false,
-		usedBy:    "iptables rules (preferred)",
+		usedBy:    "privilege escalation (one of pkexec or sudo is required)",
 		hint:      "install polkit (usually pre-installed)",
 		linuxOnly: true,
 	},
 	{
 		name:     depSudo,
 		required: false,
-		usedBy:   "iptables rules (fallback)",
+		usedBy:   "privilege escalation (one of pkexec or sudo is required)",
 		hint:     "install sudo",
 	},
 	{
@@ -147,6 +148,15 @@ var dependencies = []dependency{
 		name:     depTCPdump,
 		required: false,
 		usedBy:   "tap (packet capture)",
+	},
+	{
+		name:     depIP,
+		required: false,
+		// netroute.SubnetRouted runs `ip route get` and fails open when ip is
+		// missing, so the route check silently passes; flag it here instead.
+		usedBy:    "doctor (guest route check)",
+		hint:      "install iproute2 (Debian/Ubuntu) or iproute (Fedora/RHEL)",
+		linuxOnly: true,
 	},
 }
 

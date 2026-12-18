@@ -7,7 +7,7 @@ Get started with abox in five minutes.
 A Linux system with:
 - KVM support (check with `lscpu | grep Virtualization`)
 - libvirt/QEMU installed
-- Go 1.25+ (for building)
+- Go 1.26+ (for building)
 
 ## Installation
 

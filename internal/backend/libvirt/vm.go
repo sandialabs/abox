@@ -5,13 +5,10 @@ package libvirt
 import (
 	"context"
 	"fmt"
-	"os"
-	"slices"
 	"strings"
 
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
-	"github.com/sandialabs/abox/internal/logging"
 	"github.com/sandialabs/abox/internal/virsh"
 )
 
@@ -74,50 +71,10 @@ func (m *VMManager) PauseReason(name string) string {
 	return strings.TrimSuffix(reason, ")")
 }
 
-// Remove removes a VM definition and its storage.
-//
-// Legacy (pre-multi-user) names are shared across users, so before destroying a
-// domain found under one — with --remove-all-storage, which makes a wrong match
-// unrecoverable — verify one of its disks is this instance's disk, the same
-// ownership gate UpgradeResourceNames applies. Fail closed on a probe error; a
-// confirmed-foreign domain is left alone (nothing of ours lives under it) and
-// the caller's instance-data removal proceeds. The name resolution and the gate
-// deliberately come from ONE config load (not domainName plus a second load):
-// two loads could disagree under a concurrent save, resolving the shared legacy
-// name while skipping the gate that protects it.
+// Remove removes a VM definition and its storage. The per-user domain name
+// includes the uid, so it can only be this user's.
 func (m *VMManager) Remove(ctx context.Context, name string) error {
-	inst, paths, err := config.Load(name)
-	if err != nil {
-		// Same fallback discipline as domainName: without a config that proves
-		// the legacy scheme, never target the shared legacy name — the per-user
-		// derivation is ours or absent.
-		domain := config.DomainNameFor(os.Getuid(), name)
-		logging.Warn("could not load instance config to resolve domain name for removal; assuming per-user scheme",
-			"instance", name, "domain", domain, "error", err)
-		return virsh.DeleteDomain(domain)
-	}
-	domain := inst.ResolvedVMName()
-	if !inst.UsesCurrentNames() {
-		// Fail closed through BOTH probes: a transient listing error must not
-		// read as "absent" and skip the ownership gate — the fall-through below
-		// destroys storage.
-		exists, derr := virsh.DomainDefined(domain)
-		if derr != nil {
-			return fmt.Errorf("cannot verify legacy-named domain %s exists before removal: %w", domain, derr)
-		}
-		if exists {
-			disks, derr := virsh.DomainDiskPaths(domain)
-			if derr != nil {
-				return fmt.Errorf("cannot verify ownership of legacy-named domain %s before removal: %w", domain, derr)
-			}
-			if !slices.Contains(disks, paths.Disk) {
-				logging.Warn("legacy-named domain does not use this instance's disk (likely another user's same-named instance); leaving it alone",
-					"instance", name, "domain", domain, "disk", paths.Disk)
-				return nil
-			}
-		}
-	}
-	return virsh.DeleteDomain(domain)
+	return virsh.DeleteDomain(domainName(name))
 }
 
 // Exists checks if a VM is defined.
@@ -132,7 +89,11 @@ func (m *VMManager) IsRunning(name string) bool {
 
 // State returns the current VM state.
 func (m *VMManager) State(name string) backend.VMState {
-	state := virsh.DomainState(domainName(name))
+	return parseDomainState(virsh.DomainState(domainName(name)))
+}
+
+// parseDomainState maps a `virsh domstate` value to a backend.VMState.
+func parseDomainState(state string) backend.VMState {
 	switch state {
 	case "running":
 		return backend.VMStateRunning

@@ -3,6 +3,8 @@ package edit
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -64,7 +66,7 @@ func testInstance() *config.Instance {
 		Subnet:     "10.10.10.0/24",
 		Gateway:    "10.10.10.1",
 		IPAddress:  "10.10.10.10",
-		Bridge:     "abox-edity",
+		Bridge:     config.GenerateBridgeName(os.Getuid(), "edity"),
 		MACAddress: "52:54:00:aa:bb:cc",
 	}
 }
@@ -238,7 +240,7 @@ func TestEditSubnet_SuccessMutatesConfigAndDeletesNetwork(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if deletedNetwork != "abox-edity" {
+	if deletedNetwork != config.GenerateBridgeName(os.Getuid(), "edity") {
 		t.Errorf("Network().Delete called with %q, want abox-edity", deletedNetwork)
 	}
 	if inst.Subnet != "10.77.0.0/24" {
@@ -254,7 +256,7 @@ func TestEditSubnet_SuccessMutatesConfigAndDeletesNetwork(t *testing.T) {
 		t.Error("SubnetPinned = false; an explicitly edited subnet must be pinned like create --subnet")
 	}
 	// Bridge and MAC are referenced by the domain XML and must not change.
-	if inst.Bridge != "abox-edity" || inst.MACAddress != "52:54:00:aa:bb:cc" {
+	if inst.Bridge != config.GenerateBridgeName(os.Getuid(), "edity") || inst.MACAddress != "52:54:00:aa:bb:cc" {
 		t.Errorf("Bridge/MAC changed: %q / %q", inst.Bridge, inst.MACAddress)
 	}
 	if !strings.Contains(change, "10.10.10.0/24 -> 10.77.0.0/24") {
@@ -365,5 +367,42 @@ func TestEditSubnet_RejectsLiveFilterDaemons(t *testing.T) {
 	}
 	if inst.Subnet != "10.10.10.0/24" {
 		t.Errorf("instance subnet mutated despite live daemons: %q", inst.Subnet)
+	}
+}
+
+// TestRunEdit_RefusesLegacyNames: a pre-v0.11 instance's network may belong to
+// another user's same-named instance, so `config edit` refuses it outright
+// (instance.RequireCurrent) before any change, and the config is untouched.
+func TestRunEdit_RefusesLegacyNames(t *testing.T) {
+	isolateDataDir(t)
+	inst := testInstance()
+	inst.Version = config.CurrentInstanceVersion
+	inst.Base, inst.CPUs, inst.Memory, inst.Disk = "ubuntu-24.04", 2, 4096, "20G"
+	inst.Bridge = config.LegacyBridgeName(inst.Name)
+	paths, err := config.GetPaths(inst.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.EnsureDirs(paths); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Save(inst, paths); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := &Options{Factory: testFactory(), Name: inst.Name}
+	cmd := NewCmdEdit(opts.Factory, nil)
+	cmd.SetArgs([]string{inst.Name, "--cpus", "4"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "v0.10 or earlier") {
+		t.Fatalf("err = %v, want pre-v0.11 refusal", err)
+	}
+	reloaded, _, err := config.Load(inst.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.CPUs != 2 {
+		t.Errorf("refused edit still changed the config: cpus = %d", reloaded.CPUs)
 	}
 }

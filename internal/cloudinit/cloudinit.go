@@ -165,11 +165,16 @@ ssh_deletekeys: false
 		}
 	}
 
-	// Append bootcmd sections from contributors
+	// Collect all bootcmd entries into one section (a second `bootcmd:` key
+	// would silently override the first)
+	var bootcmdEntries []string
 	for _, contrib := range allContributions {
-		if contrib.Bootcmd != "" {
-			content.WriteString(contrib.Bootcmd)
-		}
+		bootcmdEntries = append(bootcmdEntries, contrib.Bootcmd...)
+	}
+	if len(bootcmdEntries) > 0 {
+		content.WriteString("bootcmd:\n")
+		content.WriteString(strings.Join(bootcmdEntries, "\n"))
+		content.WriteString("\n")
 	}
 
 	// Collect all write_files entries

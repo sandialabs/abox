@@ -38,7 +38,7 @@ func TestCheckHelperVersion(t *testing.T) {
 		{"release vs release commit mismatch", release, "pong v1.2.3 deadbee", false, "version mismatch"},
 		{"release vs release prerelease", release, "pong v1.3.0-rc.1 deadbee", false, "version mismatch"},
 		{"commit prefix too short", release, "pong v1.2.3 abc12", false, "version mismatch"},
-		{"release CLI, bare pong", release, "pong", false, "reinstall the helper with 'make install-helper'"},
+		{"release CLI, bare pong", release, "pong", false, "upgrade it so it matches the CLI"},
 		{"release CLI, dev helper", release, "pong v1.2.3-1-gdeadbee deadbee", false, "version mismatch"},
 		{"release CLI, dirty helper", release, "pong v1.2.3-dirty abc1234", false, "version mismatch"},
 		{"release CLI, go build helper", release, "pong dev none", false, "version mismatch"},
@@ -82,7 +82,7 @@ func TestCheckHelperVersionMismatchMentionsBothSides(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for mismatched helper version")
 	}
-	for _, want := range []string{"v9.9.9", "deadbeef", version.Version, version.Commit, "make install-helper"} {
+	for _, want := range []string{"v9.9.9", "deadbeef", version.Version, version.Commit, "reinstall the helper"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("expected error to contain %q, got %q", want, err.Error())
 		}

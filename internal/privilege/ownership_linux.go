@@ -19,18 +19,14 @@ import (
 // recomputed from the socket-peer uid (never from request contents) and the
 // request must name exactly that resource.
 //
-// The derivations below MUST match config.GenerateBridgeName and
-// config.LegacyBridgeName; they are hardcoded here (not imported) so the
+// The derivation below MUST match config.GenerateBridgeName; it is hardcoded here (not imported) so the
 // trusted code states explicitly what it authorizes, following the
 // libvirtImagesParent convention (storage_linux.go). A sync test in this
 // package (tests are not TCB) asserts the two stay identical.
 
 // ownedBridgeName recomputes the per-user bridge for (uid, instance):
 // "abx-" + the first 8 bytes of sha256("<uid>/<instance>") as 11 base62 chars
-// (all 64 bits fit; hex would keep only 44, cheap to collide offline). The
-// "abx-" prefix is disjoint from both legacy derivations ("abox-", "ab-"), so a legacy name
-// can never collide with — and thereby get legacy-leniency teardown on —
-// another user's current per-user bridge.
+// (all 64 bits fit; hex would keep only 44, cheap to collide offline).
 func ownedBridgeName(uid int, instance string) string {
 	h := sha256.Sum256(fmt.Appendf(nil, "%d/%s", uid, instance))
 	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -41,17 +37,6 @@ func ownedBridgeName(uid int, instance string) string {
 		v /= 62
 	}
 	return "abx-" + string(out[:])
-}
-
-// legacyBridgeName returns the pre-multi-user (name-only) bridge derivation
-// for an instance: "abox-<name>" when it fits the 15-char interface limit, else
-// "ab-" + first 12 hex chars of sha256(name).
-func legacyBridgeName(instance string) string {
-	if len("abox-"+instance) <= 15 {
-		return "abox-" + instance
-	}
-	h := sha256.Sum256([]byte(instance))
-	return fmt.Sprintf("ab-%x", h[:6])
 }
 
 // vmnet interface names ("vmnetN") are matched with safeVMNetName from
@@ -87,21 +72,13 @@ func (op egressOp) String() string {
 //
 //  1. The bridge recomputed from (peer uid, request instance) — the caller's own
 //     per-user bridge — is always authorized.
-//  2. A bridge matching the LEGACY name-only derivation of the instance is
-//     authorized for Remove/Verify only, audit-logged: ownership of a legacy name
-//     is unverifiable (any user can derive it), but stop/remove of a pre-multi-user
-//     instance — and the start-time name upgrade itself — must keep working.
-//     Apply is refused: `abox start` upgrades the instance to per-user names
-//     before it ever applies rules, so a legacy Apply only ever comes from an
-//     outdated or hostile client. The residual (another user flushing a legacy
-//     instance's chains until its next start) is no worse than the pre-check
-//     state and ends with the upgrade.
-//  3. vmnetN interfaces are authorized with an audit record: they are VMware
+//  2. vmnetN interfaces are authorized with an audit record: they are VMware
 //     infrastructure, not derivable from (uid, instance); the vmware backend is
 //     an explicit experimental opt-in (ABOX_BACKEND=vmware).
-//  4. Everything else — including an empty instance name, which an up-to-date
-//     abox always sends — is refused. The caller binary is not trusted:
-//     leniency for a missing field would be a bypass.
+//  3. Everything else is refused, including the name-only bridges of pre-v0.11
+//     instances (ownership unverifiable: any user can derive them) and an empty
+//     instance name, which an up-to-date abox always sends. The caller binary is
+//     not trusted: leniency for a missing field would be a bypass.
 func authorizeBridge(allowedUID int, req *rpc.EgressReq, op egressOp) error {
 	if req.Instance == "" {
 		return fmt.Errorf("egress request for bridge %q carries no instance name; "+
@@ -112,17 +89,6 @@ func authorizeBridge(allowedUID int, req *rpc.EgressReq, op egressOp) error {
 	}
 
 	if req.Bridge == ownedBridgeName(allowedUID, req.Instance) {
-		return nil
-	}
-
-	if req.Bridge == legacyBridgeName(req.Instance) {
-		if op == egressApply {
-			return fmt.Errorf("bridge %q uses the legacy shared-name scheme, whose ownership "+
-				"cannot be verified; stop the instance and start it with an up-to-date abox to "+
-				"upgrade it to per-user names", req.Bridge)
-		}
-		logging.Audit("privilege-helper.egress", "warning", fmt.Sprintf("%s on legacy-named bridge (ownership unverifiable)", op),
-			"bridge", req.Bridge, "instance", req.Instance, "caller_uid", allowedUID)
 		return nil
 	}
 

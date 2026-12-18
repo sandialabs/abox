@@ -94,11 +94,21 @@ XDG_DATA_HOME
 
 XDG_RUNTIME_DIR
   Directory for runtime files (sockets, temp files).
-  Default: /run/user/<uid>
+  Default: /run/user/<uid>. Without one, abox uses $TMPDIR when it is private
+  to the user (macOS), else a private $TMPDIR/abox-<uid> directory.
 
   Used for:
-    - DNS filter Unix sockets
+    - DNS/HTTP filter and monitor Unix sockets and PID files
     - Temporary cloud-init ISOs during creation
+
+ABOX_TUI_HOLD
+  When a progress TUI (e.g. "abox up") fails in an interactive terminal, it
+  stays open so the output can be scrolled. Set to 0, false, or no to exit
+  immediately instead, e.g. when automation runs abox under a pty.
+
+CI
+  Any non-empty value disables holding the TUI open on failure, like
+  ABOX_TUI_HOLD=0.
 
 XDG_CONFIG_HOME
   Base directory for configuration files.

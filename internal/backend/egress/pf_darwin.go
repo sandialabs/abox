@@ -13,6 +13,7 @@ import (
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/internal/firewall"
 	"github.com/sandialabs/abox/internal/logging"
+	"github.com/sandialabs/abox/internal/pfvalidate"
 )
 
 // PfBase is the shared, embeddable state + behavior of a pf egress controller. A
@@ -39,7 +40,8 @@ func (b *PfBase) Enforcer() (backend.PfEnforcer, error) {
 }
 
 // LoadInstanceAnchor builds the subnet-keyed ruleset for an instance and loads it
-// into the per-instance pf anchor (abox/<instance>), then writes the unprivileged
+// into the per-instance pf anchor (abox/u<uid>_<instance>, derived helper-side
+// from the caller's uid; see pfvalidate.AnchorName), then writes the unprivileged
 // "applied" marker. It is the shared tail of each darwin backend's rule-loading
 // path; the only per-backend difference is where iface comes from (vfkit resolves
 // its vmnet bridge post-boot, vmware its vmnet interface pre-boot), so callers
@@ -104,13 +106,16 @@ func (b *PfBase) LoadPreBootDeny(ctx context.Context, inst *config.Instance) err
 // failure to acquire/flush is surfaced loudly (WarnEgressLeak) since orphaned pf
 // rules would outlive the instance.
 func (b *PfBase) Remove(ctx context.Context, inst *config.Instance) error {
-	manualCleanup := fmt.Sprintf("flush the anchor with: sudo pfctl -a abox/%s -F all", inst.Name)
+	// The helper derives the anchor from the socket peer uid; this is the same
+	// derivation, used only for the human-facing cleanup hint.
+	anchor := pfvalidate.AnchorName(os.Getuid(), inst.Name)
+	manualCleanup := fmt.Sprintf("flush the anchor with: sudo pfctl -a %s -F all", anchor)
 	if enf, err := b.Enforcer(); err != nil {
 		backend.WarnEgressLeak("could not acquire pf enforcer to flush the instance anchor; pf rules may remain",
-			inst.Name, "anchor", "abox/"+inst.Name, manualCleanup, err)
+			inst.Name, "anchor", anchor, manualCleanup, err)
 	} else if err := enf.FlushAnchor(ctx, inst.Name); err != nil {
 		backend.WarnEgressLeak("failed to flush the instance pf anchor; pf rules may remain",
-			inst.Name, "anchor", "abox/"+inst.Name, manualCleanup, err)
+			inst.Name, "anchor", anchor, manualCleanup, err)
 	}
 
 	if err := os.Remove(MarkerPath(inst.Name)); err != nil && !os.IsNotExist(err) {
@@ -132,7 +137,7 @@ func (b *PfBase) Verify(_ context.Context, inst *config.Instance) (bool, error) 
 // kernel-truth check: unlike the libvirt/vmware backends (which query the
 // privileged host rules), this cannot detect an anchor flushed out from under a
 // running guest by an external `pfctl -F`, because a read-only pfctl anchor query
-// (`pfctl -a abox/<name> -sr`) needs root and would require a new privileged RPC.
+// (`pfctl -a abox/u<uid>_<name> -sr`) needs root and would require a new privileged RPC.
 // That is deliberately not claimed here: the method is honest that it reflects
 // "abox loaded the anchor", not "the rules are currently in the kernel".
 //
