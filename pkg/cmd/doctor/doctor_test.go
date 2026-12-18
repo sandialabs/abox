@@ -522,25 +522,17 @@ func TestDuplicateSubnets(t *testing.T) {
 	}
 }
 
-func TestCheckFilterConsistency(t *testing.T) {
-	alive := CheckResult{Passed: true}
-	dead := CheckResult{}
-
+// TestCheckFilterConsistency_BothDead holds on every platform: with no live
+// PID and no RPC there is nothing to cross-check (where PID probing is
+// unsupported the check skips for that reason instead). The PID-dependent
+// states live in consistency_unix_test.go.
+func TestCheckFilterConsistency_BothDead(t *testing.T) {
 	// PID file in a temp dir never references a live process.
 	stalePID := t.TempDir() + "/dns.pid"
-
-	t.Run("rpc alive, pid dead -> warn", func(t *testing.T) {
-		r := checkFilterConsistency(CheckNameDNSConsistency, "dnsfilter", "dev", stalePID, "svc.log", alive, 0, 0)
-		if kind(r) != kindWarn {
-			t.Fatalf("kind = %v, want warn (%+v)", kind(r), r)
-		}
-	})
-	t.Run("both dead -> skip (already reported)", func(t *testing.T) {
-		r := checkFilterConsistency(CheckNameDNSConsistency, "dnsfilter", "dev", stalePID, "svc.log", dead, 0, 0)
-		if kind(r) != kindSkip {
-			t.Fatalf("kind = %v, want skip (%+v)", kind(r), r)
-		}
-	})
+	r := checkFilterConsistency(CheckNameDNSConsistency, "dnsfilter", "dev", stalePID, "svc.log", CheckResult{}, 0, 0)
+	if kind(r) != kindSkip {
+		t.Fatalf("kind = %v, want skip (%+v)", kind(r), r)
+	}
 }
 
 // TestHostProbes_SkipWhenVMStopped verifies neither probe runs for a stopped

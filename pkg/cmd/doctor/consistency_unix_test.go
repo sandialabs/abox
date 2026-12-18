@@ -52,3 +52,13 @@ func TestCheckFilterConsistency_LiveDaemon(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckFilterConsistency_StalePID covers a daemon that answers RPC while
+// its PID file references no live process: traffic still flows, so it warns.
+func TestCheckFilterConsistency_StalePID(t *testing.T) {
+	stalePID := filepath.Join(t.TempDir(), "dns.pid")
+	r := checkFilterConsistency(CheckNameDNSConsistency, "dnsfilter", "dev", stalePID, "svc.log", CheckResult{Passed: true}, 0, 0)
+	if kind(r) != kindWarn {
+		t.Fatalf("kind = %v, want warn (%+v)", kind(r), r)
+	}
+}

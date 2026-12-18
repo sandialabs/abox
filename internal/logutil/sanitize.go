@@ -2,6 +2,7 @@ package logutil
 
 import (
 	"io"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -117,7 +118,7 @@ func incompleteTail(p []byte) int {
 // success) so callers that check n == len(p) — e.g. io.Copy — do not see a
 // short write when bytes are legitimately dropped.
 func (s *SanitizingWriter) Write(p []byte) (int, error) {
-	data := append(append(make([]byte, 0, len(s.pending)+len(p)), s.pending...), p...)
+	data := slices.Concat(s.pending, p)
 	hold := incompleteTail(data)
 	s.pending = append([]byte(nil), data[len(data)-hold:]...)
 	clean := sanitizeInto(make([]byte, 0, len(data)), data[:len(data)-hold])
