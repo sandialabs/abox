@@ -320,7 +320,6 @@ const (
 	// ignores unknown names). Backend diagnostics (backend.Diagnoser) likewise
 	// appear by name only.
 	CheckNameBackend         = "Backend detection"
-	CheckNameDiskLocation    = "Disk location"
 	CheckNameRequiredTools   = "Required tools"
 	CheckNamePrivHelper      = "Privilege helper"
 	CheckNameHelperVersion   = "Helper version"

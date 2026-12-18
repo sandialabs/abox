@@ -12,6 +12,10 @@ Move abox instances between machines or create backups using the export/import c
 
 `abox import` restores an instance from an archive, automatically allocating new network resources to avoid conflicts.
 
+Export/import is also how a libvirt instance created by abox v0.10 or earlier
+moves to v0.11's per-user resource names; see
+[Pre-v0.11 instances](troubleshooting.md#pre-v011-instances-libvirt).
+
 ## Export
 
 ### Basic Export

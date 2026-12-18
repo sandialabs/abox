@@ -333,6 +333,9 @@ func allocateResources(opts *Options, name string, manifest *export.Manifest, w 
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("failed to get backend: %w", err)
 	}
+	if err := backend.ValidateInstanceNameFor(be, name); err != nil {
+		return nil, nil, nil, nil, err
+	}
 
 	paths, err := config.GetPathsForNewInstance(name, be.StorageDir())
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -98,7 +99,7 @@ func TestStartVMAndApplyFilter_FailClosedOnApplyError(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	err := startVMAndApplyFilter(context.Background(), &buf, be, "fcvm", testInstance(), &config.Paths{})
+	err := startVMAndApplyFilter(context.Background(), &buf, &buf, be, "fcvm", testInstance(), &config.Paths{})
 
 	if err == nil {
 		t.Fatal("expected an error when Apply fails, got nil")
@@ -136,7 +137,7 @@ func TestStartVMAndApplyFilter_ForceStopErrorDoesNotMaskApplyError(t *testing.T)
 	}
 
 	var buf bytes.Buffer
-	err := startVMAndApplyFilter(context.Background(), &buf, be, "fcvm", testInstance(), &config.Paths{})
+	err := startVMAndApplyFilter(context.Background(), &buf, &buf, be, "fcvm", testInstance(), &config.Paths{})
 
 	if !errors.Is(err, applyErr) {
 		t.Errorf("expected the original Apply error to be surfaced, got: %v", err)
@@ -164,7 +165,7 @@ func TestStartVMAndApplyFilter_NoEgressControllerNoForceStop(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	err := startVMAndApplyFilter(context.Background(), &buf, be, "fcvm", testInstance(), &config.Paths{})
+	err := startVMAndApplyFilter(context.Background(), &buf, &buf, be, "fcvm", testInstance(), &config.Paths{})
 
 	if err != nil {
 		t.Fatalf("expected no error when there is no egress controller, got: %v", err)
@@ -205,7 +206,7 @@ func TestRecoverDaemons_ReassertsEgress(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := recoverDaemons(&buf, be, "fcvm", testInstance(), &config.Paths{}, true); err != nil {
+	if err := recoverDaemons(&buf, &buf, be, "fcvm", testInstance(), &config.Paths{}, true); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !applyCalled {
@@ -226,7 +227,7 @@ func TestRecoverDaemons_NoEgressControllerSkipsReassert(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := recoverDaemons(&buf, be, "fcvm", testInstance(), &config.Paths{}, true); err != nil {
+	if err := recoverDaemons(&buf, &buf, be, "fcvm", testInstance(), &config.Paths{}, true); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if applyCalled {
@@ -247,55 +248,9 @@ func TestRecoverDaemons_ApplyFilteredErrorWrapped(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	err := recoverDaemons(&buf, be, "fcvm", testInstance(), &config.Paths{}, true)
+	err := recoverDaemons(&buf, &buf, be, "fcvm", testInstance(), &config.Paths{}, true)
 	if !errors.Is(err, applyErr) {
 		t.Errorf("expected the ApplyFiltered error to be wrapped and returned, got: %v", err)
-	}
-}
-
-// upgraderBackend marks the mock backend as using per-user resource names (the
-// backend.ResourceNameUpgrader capability), the gate recoverDaemons uses to
-// decide whether a legacy-named instance can have its egress re-asserted.
-type upgraderBackend struct{ *mock.Backend }
-
-func (u *upgraderBackend) UpgradeResourceNames(ctx context.Context, inst *config.Instance, paths *config.Paths) (bool, error) {
-	return false, nil
-}
-
-// TestRecoverDaemons_LegacyNamesSkipReassert: on a per-user-names backend, a
-// legacy-named RUNNING instance cannot pass the privilege helper's ownership
-// check, and the upgrade needs a stopped VM — so recoverDaemons must skip the
-// egress re-assert with stop/start guidance instead of failing the whole start.
-// A current-named instance on the same backend still re-asserts.
-func TestRecoverDaemons_LegacyNamesSkipReassert(t *testing.T) {
-	var applyCalled bool
-	stubDaemonStarts(t, func(w io.Writer, name string, be backend.Backend, brief bool) error {
-		applyCalled = true
-		return nil
-	})
-	be := &upgraderBackend{&mock.Backend{
-		EgressControllerFunc: func() backend.EgressController { return &mock.EgressController{} },
-	}}
-
-	var buf bytes.Buffer
-	// testInstance records the legacy bridge "abox-fcvm".
-	if err := recoverDaemons(&buf, be, "fcvm", testInstance(), &config.Paths{}, true); err != nil {
-		t.Fatalf("recoverDaemons must not fail for a legacy-named running instance: %v", err)
-	}
-	if applyCalled {
-		t.Error("ApplyFiltered must be skipped for a legacy-named instance (helper would refuse)")
-	}
-	if !strings.Contains(buf.String(), "legacy resource names") {
-		t.Errorf("expected a legacy-names warning with guidance, got: %q", buf.String())
-	}
-
-	inst := testInstance()
-	inst.Bridge = config.GenerateBridgeName(os.Getuid(), inst.Name)
-	if err := recoverDaemons(&buf, be, "fcvm", inst, &config.Paths{}, true); err != nil {
-		t.Fatalf("recoverDaemons: %v", err)
-	}
-	if !applyCalled {
-		t.Error("a current-named instance must still get its egress re-asserted")
 	}
 }
 
@@ -309,7 +264,7 @@ func TestRecoverDaemons_RuntimeDirErrRefused(t *testing.T) {
 	}
 	rdErr := errors.New("no private runtime directory")
 	var buf bytes.Buffer
-	if err := recoverDaemons(&buf, be, "fcvm", testInstance(), &config.Paths{RuntimeDirErr: rdErr}, true); !errors.Is(err, rdErr) {
+	if err := recoverDaemons(&buf, &buf, be, "fcvm", testInstance(), &config.Paths{RuntimeDirErr: rdErr}, true); !errors.Is(err, rdErr) {
 		t.Fatalf("recoverDaemons = %v, want the recorded runtime-dir error", err)
 	}
 }
@@ -339,7 +294,7 @@ func TestStartVMAndApplyFilter_SuccessKeepsVMRunning(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := startVMAndApplyFilter(context.Background(), &buf, be, "fcvm", testInstance(), &config.Paths{}); err != nil {
+	if err := startVMAndApplyFilter(context.Background(), &buf, &buf, be, "fcvm", testInstance(), &config.Paths{}); err != nil {
 		t.Fatalf("expected success, got: %v", err)
 	}
 	if !applyCalled {
@@ -393,7 +348,7 @@ func stubReconcile(t *testing.T, calls *[]bool) {
 	t.Helper()
 	orig := reconcileUserResourcesFn
 	t.Cleanup(func() { reconcileUserResourcesFn = orig })
-	reconcileUserResourcesFn = func(_ io.Writer, _ *config.Instance, _ *config.Paths, freshBoot bool) {
+	reconcileUserResourcesFn = func(_, _ io.Writer, _ *config.Instance, _ *config.Paths, freshBoot bool) {
 		*calls = append(*calls, freshBoot)
 	}
 }
@@ -420,7 +375,7 @@ func TestStartPausedVM_ReconcilesUserResources(t *testing.T) {
 	be := &mock.Backend{VMFunc: func() backend.VMManager { return vm }}
 
 	var buf bytes.Buffer
-	if err := startPausedVM(context.Background(), &buf, be, "fcvm", testInstance(), &config.Paths{}, true); err != nil {
+	if err := startPausedVM(context.Background(), &buf, &buf, be, "fcvm", testInstance(), &config.Paths{}, true); err != nil {
 		t.Fatalf("startPausedVM: %v", err)
 	}
 	if len(reconciled) != 1 || reconciled[0] {
@@ -443,11 +398,227 @@ func TestStartPausedVM_ResumeFailureSkipsReconcile(t *testing.T) {
 	be := &mock.Backend{VMFunc: func() backend.VMManager { return vm }}
 
 	var buf bytes.Buffer
-	if err := startPausedVM(context.Background(), &buf, be, "fcvm", testInstance(), &config.Paths{}, true); err == nil {
+	if err := startPausedVM(context.Background(), &buf, &buf, be, "fcvm", testInstance(), &config.Paths{}, true); err == nil {
 		t.Fatal("startPausedVM succeeded despite resume failure")
 	}
 	if len(reconciled) != 0 {
 		t.Errorf("reconcile ran after a failed resume: %v", reconciled)
+	}
+}
+
+// pausedEgressBackend returns a backend whose VM starts paused and reports
+// running after Resume, with a ForceStop recorder and an egress controller (so
+// recoverDaemons re-asserts egress through the applyFilteredFn seam). Each
+// lifecycle step is appended to *order.
+func pausedEgressBackend(order *[]string) *mock.Backend {
+	return pausedEgressBackendVerified(order, true)
+}
+
+// pausedEgressBackendVerified is pausedEgressBackend whose authoritative
+// VerifyEnforced reports intact.
+func pausedEgressBackendVerified(order *[]string, intact bool) *mock.Backend {
+	ec := &mock.EgressController{
+		VerifyEnforcedFunc: func(context.Context, *config.Instance) (bool, error) {
+			*order = append(*order, "verify")
+			return intact, nil
+		},
+	}
+	resumed := false
+	vm := &mock.VMManager{
+		ResumeFunc: func(context.Context, string) error {
+			resumed = true
+			*order = append(*order, "resume")
+			return nil
+		},
+		ForceStopFunc: func(context.Context, string) error {
+			*order = append(*order, "forcestop")
+			return nil
+		},
+		StateFunc: func(string) backend.VMState {
+			if resumed {
+				return backend.VMStateRunning
+			}
+			return backend.VMStatePaused
+		},
+	}
+	return &mock.Backend{
+		VMFunc:               func() backend.VMManager { return vm },
+		EgressControllerFunc: func() backend.EgressController { return ec },
+	}
+}
+
+// currentNamesInstance is testInstance with a per-user bridge, so recoverDaemons
+// re-asserts egress instead of taking the legacy-names skip.
+func currentNamesInstance() *config.Instance {
+	inst := testInstance()
+	inst.Bridge = config.GenerateBridgeName(os.Getuid(), inst.Name)
+	return inst
+}
+
+// TestStartPausedVM_RestoresEgressBeforeResume: the guest must not execute
+// before its egress enforcement is re-asserted, so the re-assert runs while the
+// VM is still paused, and no force-stop happens on the happy path.
+func TestStartPausedVM_RestoresEgressBeforeResume(t *testing.T) {
+	swapResumeRecheckDelay(t)
+	var order []string
+	stubDaemonStarts(t, func(io.Writer, string, backend.Backend, bool) error {
+		order = append(order, "egress")
+		return nil
+	})
+	var reconciled []bool
+	stubReconcile(t, &reconciled)
+
+	be := pausedEgressBackend(&order)
+	var buf bytes.Buffer
+	if err := startPausedVM(context.Background(), &buf, &buf, be, "fcvm", currentNamesInstance(), &config.Paths{}, true); err != nil {
+		t.Fatalf("startPausedVM: %v", err)
+	}
+	if want := []string{"egress", "resume"}; !slices.Equal(order, want) {
+		t.Errorf("lifecycle order = %v, want %v", order, want)
+	}
+}
+
+// TestStartPausedVM_PreResumeFailureRetriesAfterResume: a backend that cannot
+// (re)bind enforcement to a paused domain gets one retry on the running VM; a
+// successful retry keeps the VM running.
+func TestStartPausedVM_PreResumeFailureRetriesAfterResume(t *testing.T) {
+	swapResumeRecheckDelay(t)
+	var order []string
+	calls := 0
+	stubDaemonStarts(t, func(io.Writer, string, backend.Backend, bool) error {
+		calls++
+		order = append(order, "egress")
+		if calls == 1 {
+			return errors.New("cannot update device on a paused domain")
+		}
+		return nil
+	})
+	var reconciled []bool
+	stubReconcile(t, &reconciled)
+
+	be := pausedEgressBackend(&order)
+	var buf bytes.Buffer
+	if err := startPausedVM(context.Background(), &buf, &buf, be, "fcvm", currentNamesInstance(), &config.Paths{}, true); err != nil {
+		t.Fatalf("startPausedVM: %v", err)
+	}
+	if want := []string{"egress", "verify", "resume", "egress"}; !slices.Equal(order, want) {
+		t.Errorf("lifecycle order = %v, want %v", order, want)
+	}
+	if len(reconciled) != 1 {
+		t.Errorf("reconcile calls = %v, want exactly one", reconciled)
+	}
+}
+
+// TestStartPausedVM_EgressFailureFailsClosed: when egress enforcement cannot be
+// restored before or after resume, the VM is force-stopped — never left running
+// unfiltered — and nothing is reconciled against it.
+func TestStartPausedVM_EgressFailureFailsClosed(t *testing.T) {
+	swapResumeRecheckDelay(t)
+	var order []string
+	applyErr := errors.New("boom: could not re-load egress rules")
+	stubDaemonStarts(t, func(io.Writer, string, backend.Backend, bool) error {
+		order = append(order, "egress")
+		return applyErr
+	})
+	var reconciled []bool
+	stubReconcile(t, &reconciled)
+
+	be := pausedEgressBackend(&order)
+	var buf bytes.Buffer
+	err := startPausedVM(context.Background(), &buf, &buf, be, "fcvm", currentNamesInstance(), &config.Paths{}, true)
+	if !errors.Is(err, applyErr) {
+		t.Fatalf("startPausedVM = %v, want the egress error", err)
+	}
+	if want := []string{"egress", "verify", "resume", "egress", "forcestop"}; !slices.Equal(order, want) {
+		t.Errorf("lifecycle order = %v, want %v", order, want)
+	}
+	if len(reconciled) != 0 {
+		t.Errorf("reconcile ran against a fail-closed VM: %v", reconciled)
+	}
+}
+
+// TestStartPausedVM_UnverifiedEgressKeepsPaused: when the pre-resume restore
+// fails and the host rules cannot be positively verified intact (negative,
+// error, or a marker-only check such as macOS pf), the guest must stay paused:
+// it may never run before its filtering is known to be in force.
+func TestStartPausedVM_UnverifiedEgressKeepsPaused(t *testing.T) {
+	swapResumeRecheckDelay(t)
+	applyErr := errors.New("subnet already claimed by another anchor")
+	stubDaemonStarts(t, func(io.Writer, string, backend.Backend, bool) error { return applyErr })
+	var reconciled []bool
+	stubReconcile(t, &reconciled)
+
+	t.Run("verify reports not enforced", func(t *testing.T) {
+		var order []string
+		be := pausedEgressBackendVerified(&order, false)
+		var buf bytes.Buffer
+		err := startPausedVM(context.Background(), &buf, &buf, be, "fcvm", currentNamesInstance(), &config.Paths{}, true)
+		if !errors.Is(err, applyErr) {
+			t.Fatalf("err = %v, want the restore error", err)
+		}
+		if slices.Contains(order, "resume") {
+			t.Errorf("guest resumed without verified enforcement: %v", order)
+		}
+	})
+
+	t.Run("verify errors", func(t *testing.T) {
+		var order []string
+		be := pausedEgressBackend(&order)
+		be.EgressControllerFunc = func() backend.EgressController {
+			return &mock.EgressController{VerifyEnforcedFunc: func(context.Context, *config.Instance) (bool, error) {
+				return true, errors.New("helper unreachable")
+			}}
+		}
+		var buf bytes.Buffer
+		if err := startPausedVM(context.Background(), &buf, &buf, be, "fcvm", currentNamesInstance(), &config.Paths{}, true); err == nil {
+			t.Fatal("expected an error")
+		}
+		if slices.Contains(order, "resume") {
+			t.Errorf("guest resumed despite a verify error: %v", order)
+		}
+	})
+
+	t.Run("marker-only verification is not trusted", func(t *testing.T) {
+		var order []string
+		be := pausedEgressBackend(&order)
+		be.EgressControllerFunc = func() backend.EgressController { return &markerOnlyEgress{} }
+		var buf bytes.Buffer
+		if err := startPausedVM(context.Background(), &buf, &buf, be, "fcvm", currentNamesInstance(), &config.Paths{}, true); err == nil {
+			t.Fatal("expected an error")
+		}
+		if slices.Contains(order, "resume") {
+			t.Errorf("guest resumed on a non-authoritative check: %v", order)
+		}
+	})
+	if len(reconciled) != 0 {
+		t.Errorf("reconcile ran against a paused-on-failure VM: %v", reconciled)
+	}
+}
+
+// markerOnlyEgress reports enforced but declares its check non-authoritative,
+// like the macOS pf backends.
+type markerOnlyEgress struct{ mock.EgressController }
+
+func (*markerOnlyEgress) VerifyEnforced(context.Context, *config.Instance) (bool, error) {
+	return true, nil
+}
+func (*markerOnlyEgress) EnforcementIsAuthoritative() bool { return false }
+
+// TestStartPausedVM_RuntimeDirErrKeepsPaused: a runtime-dir failure can't be
+// fixed by resuming, so the guest stays paused (no resume, no force-stop).
+func TestStartPausedVM_RuntimeDirErrKeepsPaused(t *testing.T) {
+	swapResumeRecheckDelay(t)
+	var order []string
+	stubDaemonStarts(t, func(io.Writer, string, backend.Backend, bool) error { return nil })
+	be := pausedEgressBackend(&order)
+	rdErr := errors.New("no private runtime directory")
+	var buf bytes.Buffer
+	err := startPausedVM(context.Background(), &buf, &buf, be, "fcvm", currentNamesInstance(), &config.Paths{RuntimeDirErr: rdErr}, true)
+	if !errors.Is(err, rdErr) {
+		t.Fatalf("startPausedVM = %v, want the runtime-dir error", err)
+	}
+	if len(order) != 0 {
+		t.Errorf("VM was touched despite a runtime-dir failure: %v", order)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/internal/dnsfilter"
 	"github.com/sandialabs/abox/internal/httpfilter"
+	"github.com/sandialabs/abox/internal/logutil"
 	"github.com/sandialabs/abox/internal/sshutil"
 	"github.com/sandialabs/abox/internal/sysutil"
 	"github.com/sandialabs/abox/pkg/cmd/completion"
@@ -163,13 +165,13 @@ func checkInVMDNS(paths *config.Paths, inst *config.Instance, vmIP string, sshWo
 		result.Skipped = true
 		return result
 	}
-	if testDNSResolution(paths, inst.GetUser(), vmIP, inst.Gateway) {
+	if testDNSResolution(paths, inst.GetUser(), vmIP) {
 		result.Passed = true
 		return result
 	}
 	result.Details = fmt.Sprintf("DNS query to %s failed", dnsfilter.HealthcheckDomain)
 	if testTCPConnect(paths, inst.GetUser(), vmIP, inst.Gateway, 53) {
-		result.Hint = "TCP connection to DNS port 53 works but dig query failed - check dnsfilter or " + natRulesDesc
+		result.Hint = "TCP connection to DNS port 53 works but the DNS query failed - check dnsfilter or " + natRulesDesc
 	} else {
 		result.Hint = "Cannot establish TCP connection to gateway:53 - check " + filterRulesDesc
 	}
@@ -195,7 +197,19 @@ func checkInVMHTTP(paths *config.Paths, inst *config.Instance, vmIP string, sshW
 	return result
 }
 
+// forDisplay returns a copy of r whose free-text fields are safe to render on
+// the operator's terminal. Details and hints can carry guest-controlled text
+// (e.g. the guest's HTTP_PROXY value), which could otherwise embed escape
+// sequences or line breaks to forge a passing result; see logutil.SanitizeLine.
+func (r CheckResult) forDisplay() CheckResult {
+	r.Name = logutil.SanitizeLine(r.Name)
+	r.Details = logutil.SanitizeLine(r.Details)
+	r.Hint = logutil.SanitizeLine(r.Hint)
+	return r
+}
+
 func printResult(w io.Writer, r CheckResult) {
+	r = r.forDisplay()
 	switch kind(r) {
 	case kindSkip:
 		fmt.Fprintf(w, "  - %s (skipped)\n", r.Name)
@@ -275,24 +289,43 @@ func testGatewayPing(paths *config.Paths, user, ip, gateway string) bool {
 	return runSSHCommand(paths, user, ip, "ping", "-c", "1", "-W", "2", gateway)
 }
 
-// testTCPConnect tests raw TCP connectivity to a host:port using nc (netcat).
-// This helps distinguish between network-level issues (can't TCP connect) and
-// application-level issues (TCP works but service not responding correctly).
+// testTCPConnect tests raw TCP connectivity from the guest to host:port with
+// bash's /dev/tcp (see sshutil.TCPProbeCommand for why not nc). This helps
+// distinguish network-level issues (can't TCP connect) from application-level
+// issues (TCP works but service not responding correctly).
 func testTCPConnect(paths *config.Paths, user, ip, host string, port int) bool {
-	portStr := strconv.Itoa(port)
-	return runSSHCommand(paths, user, ip, "nc", "-z", "-w", "2", host, portStr)
+	addr, err := netip.ParseAddr(host)
+	if err != nil || port < 1 || port > 65535 {
+		return false
+	}
+	return runSSHCommand(paths, user, ip, sshutil.TCPProbeCommand(addr, uint16(port)))
 }
 
-func testDNSResolution(paths *config.Paths, user, ip, gateway string) bool {
-	// Test port 53, which is what the VM actually uses. Iptables PREROUTING
-	// redirects port 53 to the actual dnsfilter port.
-	output, err := runSSHCommandOutput(paths, user, ip,
-		"dig", "@"+gateway, dnsfilter.HealthcheckDomain, "+short", "+time=2", "+tries=1")
+// testDNSResolution resolves the healthcheck domain inside the guest through its
+// configured resolver, which abox points at the gateway (port 53, redirected to
+// dnsfilter by iptables PREROUTING); checkDNSConfig verifies that pointing
+// separately. getent (glibc) is on every guest image, unlike dig, which the
+// Debian and AlmaLinux cloud images do not ship. The timeout bounds a resolver
+// that never answers.
+func testDNSResolution(paths *config.Paths, user, ip string) bool {
+	domain := strings.TrimSuffix(dnsfilter.HealthcheckDomain, ".")
+	output, err := runSSHCommandOutput(paths, user, ip, "timeout 5 getent ahosts "+domain)
 	if err != nil {
 		return false
 	}
-	// dig +short returns "127.0.0.1\n" for our healthcheck domain
-	return strings.TrimSpace(string(output)) == loopbackIP
+	return healthcheckResolved(string(output))
+}
+
+// healthcheckResolved reports whether `getent ahosts` output contains the
+// loopback answer dnsfilter returns for the healthcheck domain. Each line is
+// "<address> <socktype> [<name>]".
+func healthcheckResolved(output string) bool {
+	for line := range strings.SplitSeq(output, "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == loopbackIP {
+			return true
+		}
+	}
+	return false
 }
 
 func testHTTPProxy(paths *config.Paths, user, ip, gateway string, httpPort int) bool {

@@ -4,7 +4,8 @@ This document details the system requirements and dependencies for running abox.
 
 ## Supported Operating Systems
 
-Abox is tested on:
+Abox is supported on these Linux hosts (the e2e matrix exercises the guest
+images listed in [Base Images](base-images.md), not every host distribution):
 
 - **Ubuntu 22.04+** (LTS recommended)
 - **Debian 13+** (Trixie and newer)
@@ -20,7 +21,7 @@ Other Linux distributions with libvirt 8.0+ and QEMU 6.0+ should work.
 
 | Software | Version | Purpose |
 |----------|---------|---------|
-| Go | 1.25+ | Building the abox binary |
+| Go | 1.26+ | Building the abox binary |
 
 ### Runtime Dependencies
 
@@ -40,6 +41,7 @@ Other Linux distributions with libvirt 8.0+ and QEMU 6.0+ should work.
 | genisoimage | Yes** | genisoimage | genisoimage (EPEL on RHEL) | Cloud-init ISO creation |
 | xorriso | Yes** | xorriso | xorriso | Cloud-init ISO creation |
 | tcpdump | No | tcpdump | tcpdump | Packet capture (tap command) |
+| ip | No | iproute2 | iproute | Guest route check (`abox doctor`) |
 
 *At least one of pkexec or sudo is required.
 **At least one of genisoimage or xorriso is required.
@@ -75,6 +77,7 @@ Checking dependencies...
   iptables     ok
   fusermount   ok
   tcpdump      ok
+  ip           ok
 
   libvirt group: member
   qemu disk access group: member

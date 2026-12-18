@@ -122,10 +122,11 @@ func base62Hash(h [sha256.Size]byte) string {
 	return string(out[:])
 }
 
-// LegacyBridgeName reproduces the pre-multi-user bridge derivation (name-only):
-// short names "abox-<name>", long names "ab-<hash(name)>". Used to recognize and
-// tear down objects created by older abox versions, and by the single-user macOS
-// backends which keep the name-only scheme. Do not use for new libvirt instances.
+// LegacyBridgeName is the name-only bridge derivation: short names
+// "abox-<name>", long names "ab-<hash(name)>". The vfkit and vmware backends use
+// it for their own (single-user) networks; for libvirt it is what abox v0.10 and
+// earlier recorded, which IsPreV011 recognizes. Do not use for new libvirt
+// instances.
 func LegacyBridgeName(instanceName string) string {
 	if len("abox-"+instanceName) <= 15 {
 		return "abox-" + instanceName
@@ -148,42 +149,43 @@ func FilterNameFor(uid int, instanceName string) string {
 	return fmt.Sprintf("abox-%d-%s-traffic", uid, instanceName)
 }
 
-// LegacyDomainName and LegacyFilterName reproduce the pre-multi-user name-only
-// derivations, used to operate on (and tear down) objects created by older abox
-// versions, and by the single-user macOS backends.
+// LegacyDomainName and LegacyFilterName reproduce the name-only libvirt
+// derivations used by abox v0.10 and earlier, for the pre-v0.11 salvage path
+// (export's halt check, remove's ownership-checked undefine and cleanup hints).
 func LegacyDomainName(instanceName string) string { return "abox-" + instanceName }
 
 // LegacyFilterName returns the pre-multi-user nwfilter name (see LegacyDomainName).
 func LegacyFilterName(instanceName string) string { return "abox-" + instanceName + "-traffic" }
 
-// UsesCurrentNames reports whether this instance's host-global object names use
-// the per-user scheme. There is no persisted flag: the recorded bridge IS the
-// record of what was last created. An instance whose bridge matches the current
-// (uid, name) derivation was created (or auto-upgraded) under the per-user
-// scheme; anything else — a legacy name-only bridge, or a bridge recorded under
-// a different uid (copied instance dir) — still has objects under the OLD names,
-// which the Resolved* accessors keep targeting until `abox start` upgrades it.
-func (i *Instance) UsesCurrentNames() bool {
-	return i.Bridge == GenerateBridgeName(os.Getuid(), i.Name)
+// libvirtBackend is the libvirt backend identifier (internal/backend/libvirt.Name).
+// Duplicated here because config cannot import the backend packages.
+const libvirtBackend = "libvirt"
+
+// usesLibvirt reports whether the instance runs on the libvirt backend, the only
+// backend whose host-global object names became per-user in v0.11. v0.10.1 always
+// recorded the backend; an empty value is treated as libvirt on Linux (its default).
+func (i *Instance) usesLibvirt() bool {
+	return i.Backend == libvirtBackend || (i.Backend == "" && runtime.GOOS == "linux")
 }
 
-// ResolvedVMName returns the libvirt domain name this instance's objects live
-// under: the per-user name when the instance is on the current scheme, else the
-// legacy name-only derivation (see UsesCurrentNames).
-func (i *Instance) ResolvedVMName() string {
-	if i.UsesCurrentNames() {
-		return DomainNameFor(os.Getuid(), i.Name)
-	}
-	return LegacyDomainName(i.Name)
+// IsPreV011 reports whether this is a libvirt instance created by abox v0.10.x or
+// earlier: its host objects (domain abox-<name>, the name-only bridge, nwfilter
+// abox-<name>-traffic) live under the old shared names, which v0.11 no longer
+// manages. Such instances are refused by everything except the salvage path
+// (export, remove) and read-only commands — see instance.RequireCurrent.
+//
+// vfkit and vmware keep name-only names on purpose, so this is libvirt-only.
+func (i *Instance) IsPreV011() bool {
+	return i.usesLibvirt() && i.Bridge == LegacyBridgeName(i.Name)
 }
 
-// ResolvedFilterName returns the libvirt nwfilter name this instance's objects
-// live under (see ResolvedVMName).
-func (i *Instance) ResolvedFilterName() string {
-	if i.UsesCurrentNames() {
-		return FilterNameFor(os.Getuid(), i.Name)
-	}
-	return LegacyFilterName(i.Name)
+// HasForeignNames reports whether this libvirt instance records a per-user
+// bridge that is not the current user's derivation: an instance directory copied
+// from another uid, or one created by a pre-release build with a different
+// encoding. Its host objects are not ours to manage.
+func (i *Instance) HasForeignNames() bool {
+	return i.usesLibvirt() && !i.IsPreV011() && i.Bridge != "" &&
+		i.Bridge != GenerateBridgeName(os.Getuid(), i.Name)
 }
 
 // AcquireLock acquires an exclusive lock on the abox data directory.
@@ -401,7 +403,7 @@ type Instance struct {
 	Subnet        string         `yaml:"subnet"`                  // e.g., "10.10.10.0/24"
 	SubnetPinned  bool           `yaml:"subnet_pinned,omitempty"` // subnet was user-chosen (--subnet / abox.yaml); never auto re-allocated
 	Gateway       string         `yaml:"gateway"`                 // e.g., "10.10.10.1"
-	Bridge        string         `yaml:"bridge"`                  // e.g., "abox-dev"
+	Bridge        string         `yaml:"bridge"`                  // libvirt: "abx-<hash>" (see GenerateBridgeName)
 	DNS           DNSConfig      `yaml:"dns"`                     // DNS filtering configuration
 	HTTP          HTTPConfig     `yaml:"http,omitempty"`          // HTTP proxy filtering configuration
 	Monitor       MonitorConfig  `yaml:"monitor,omitempty"`       // Tetragon monitoring configuration
@@ -750,7 +752,8 @@ func LegacyRuntimePath(basename string) string {
 // PrivateRuntimeDir returns a per-user, owner-only directory for abox's runtime
 // sockets and PID files (the dns/http/monitor daemons). It prefers the per-user
 // runtime directory (XDG_RUNTIME_DIR, else /run/user/<uid>). Where none exists,
-// it falls back to privateRuntimeFallback (per-OS, see privateruntime_unix.go /
+// it uses the verified per-user $TMPDIR (macOS, see SecureRuntimeDir), and
+// failing that falls back to privateRuntimeFallback (per-OS, see privateruntime_unix.go /
 // privateruntime_other.go): on unix a verified per-uid 0700 subdirectory of the
 // system temp directory — NEVER the shared temp directory itself: there, two
 // users' same-named instances would collide on the socket/PID filenames, and
@@ -775,6 +778,15 @@ func privateRuntimeDirLenient() (string, error) {
 	// matching the previous behavior of these socket paths; the strict squat
 	// verification in the unix fallback is for the shared temp dir only.
 	if dir, err := RuntimeDir(); err == nil {
+		return dir, nil
+	}
+	// On macOS there is no XDG_RUNTIME_DIR or /run/user/<uid>, but $TMPDIR is
+	// already a per-user 0700 directory. SecureRuntimeDir verifies exactly that
+	// (it is what the privilege-helper socket is trusted on), so use it directly:
+	// it is where v0.10 put these sockets, and a per-uid subdirectory would only
+	// eat into the 104-byte sun_path budget. On Linux it resolves like RuntimeDir
+	// (XDG_RUNTIME_DIR, /run/user/<uid>), so it adds nothing once that failed.
+	if dir, err := SecureRuntimeDir(); err == nil {
 		return dir, nil
 	}
 	return privateRuntimeFallback()
@@ -1051,8 +1063,8 @@ func validateHTTPConfig(h *HTTPConfig) error {
 // IsLegacyStorage reports whether an instance's disk storage predates the
 // group-owned per-user storage model and cannot be managed by it: the old
 // monolithic root-owned layout directly under LibvirtImagesDir (shared across
-// users, no per-uid subdir). Such instances must be migrated with `abox migrate`
-// first. The current default — a per-user subdir LibvirtImagesDir/<uid>, which
+// users, no per-uid subdir). Such instances must be migrated with abox v0.10.x's
+// `abox migrate` first. The current default — a per-user subdir LibvirtImagesDir/<uid>, which
 // shares the LibvirtImagesDir prefix — is explicitly NOT legacy.
 func IsLegacyStorage(inst *Instance, paths *Paths) bool {
 	perUser := LibvirtStorageDir()
@@ -1315,6 +1327,17 @@ func UsedInstanceSubnets() (map[string]bool, error) {
 	return used, nil
 }
 
+// cgnatNet is the RFC 6598 shared address space (100.64.0.0/10). Like RFC
+// 1918 space it is never globally routed, so it is a valid instance subnet.
+var cgnatNet = &net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net.CIDRMask(10, 32)}
+
+// allowedInstanceSubnet reports whether an IPv4 network address lies in space
+// abox accepts for an instance network: RFC 1918 private ranges or RFC 6598
+// shared address space.
+func allowedInstanceSubnet(ipv4 net.IP) bool {
+	return ipv4.IsPrivate() || cgnatNet.Contains(ipv4)
+}
+
 // ValidateSubnet validates a user-provided subnet and checks for conflicts.
 // Returns the gateway IP and third octet if valid.
 func ValidateSubnet(subnet string) (gateway string, thirdOctet int, err error) {
@@ -1340,7 +1363,18 @@ func ValidateSubnet(subnet string) (gateway string, thirdOctet int, err error) {
 		return "", 0, fmt.Errorf("subnet must end with .0 (got .%d)", ipv4[3])
 	}
 
-	// Check for conflicts with existing instances
+	// The instance network becomes a connected route on the host, so every
+	// host packet to this /24 goes to the guest bridge. A subnet can come from
+	// an untrusted repo's abox.yaml, so restrict it to address space that is
+	// never globally routed: a public, loopback, link-local, multicast, or
+	// reserved /24 would hijack or blackhole host traffic to that range (e.g.
+	// the host's DNS server).
+	if !allowedInstanceSubnet(ipv4) {
+		return "", 0, fmt.Errorf("subnet %s is not in a private range; use a /24 inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, or 100.64.0.0/10", subnet)
+	}
+
+	// Check for conflicts with existing instances. Compare by overlap rather
+	// than by string so non-canonical spellings of an in-use subnet are caught.
 	instances, err := List()
 	if err != nil {
 		return "", 0, err
@@ -1352,7 +1386,10 @@ func ValidateSubnet(subnet string) (gateway string, thirdOctet int, err error) {
 			logging.Warn("skipping corrupted instance config during subnet validation", "instance", name, "error", err)
 			continue
 		}
-		if inst.Subnet == subnet {
+		if inst.Subnet == "" {
+			continue
+		}
+		if _, used, err := net.ParseCIDR(inst.Subnet); err == nil && SubnetOverlapsDefined(ipNet.String(), []*net.IPNet{used}) {
 			return "", 0, fmt.Errorf("subnet %s is already used by instance %q", subnet, name)
 		}
 	}

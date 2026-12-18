@@ -52,7 +52,9 @@ func TestTimesync(t *testing.T) {
 			t.Fatalf("failed to run abox-timesync.service: %s%s", result.Stdout, result.Stderr)
 		}
 
-		result := inst.ssh("sh", "-c", "echo $(date -u +%s) $(cat /sys/class/rtc/rtc0/since_epoch)")
+		// One string: ssh joins argv and the remote login shell re-parses it, so a
+		// split `sh -c ...` would run a bare `echo` (see guestHasCommand).
+		result := inst.ssh("echo $(date -u +%s) $(cat /sys/class/rtc/rtc0/since_epoch)")
 		fields := strings.Fields(result.Stdout)
 		if len(fields) != 2 {
 			t.Fatalf("unexpected clock output: %s%s", result.Stdout, result.Stderr)

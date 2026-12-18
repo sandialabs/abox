@@ -71,6 +71,11 @@ shell history and the process table). `--from-file` and `--stdin` are preferred;
 `--from-env` exposes the value in the `abox secrets set` process environment for
 the duration of the command.
 
+A single trailing newline (`\n` or `\r\n`) is trimmed from every source. Because
+the value is injected as an HTTP header, `set` rejects values that still contain
+control characters (CR, LF, NUL, etc.) rather than storing a value the proxy
+would refuse to inject.
+
 ## Security model
 
 **What this guarantees:** the agent never holds the key at rest. The value stays on

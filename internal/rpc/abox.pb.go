@@ -441,13 +441,8 @@ func (x *PfInstanceReq) GetInstance() string {
 type EnsureStorageRootReq struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Path  string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"` // expected /var/lib/libvirt/images/abox/<uid>
-	// regroup, when set, additionally walks the caller's OWN <uid> subtree after
-	// provisioning the root and chgrps every entry to the resolved QEMU group and
-	// fixes modes (dirs setgid, files group-readable). Used by `abox migrate`
-	// after relocating files chowned them to the caller's primary group (which
-	// loses the QEMU group). The walk root is ALWAYS the peer-uid's own subtree
-	// (derived from the socket credentials, never from this field), never follows
-	// symlinks out of it, and is otherwise a no-op.
+	// regroup is deprecated: it served `abox migrate`, removed in v0.11. The
+	// helper refuses any request that sets it.
 	Regroup       bool `protobuf:"varint,2,opt,name=regroup,proto3" json:"regroup,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

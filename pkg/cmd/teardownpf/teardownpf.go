@@ -35,7 +35,7 @@ the main PF ruleset.
 abox inserts two anchor reference lines into /etc/pf.conf on first start
 (rdr-anchor "abox/*" next to rdr-anchor "com.apple/*", and anchor "abox/*"
 next to anchor "com.apple/*") so the kernel evaluates the per-instance pf
-rules it loads into abox/<name> sub-anchors. Run this command to undo that
+rules it loads into per-user abox/u<uid>_<name> sub-anchors. Run this command to undo that
 edit; typically as part of 'make uninstall'. Safe to run multiple times.`,
 		Example: `  abox teardown-pf
   make uninstall    # calls this for you`,

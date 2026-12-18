@@ -107,6 +107,20 @@ func runStop(ctx context.Context, opts *Options, name string) error {
 		return nil
 	}
 
+	// Scope the privilege mode to this stop (see configureStopPrivilege) and
+	// restore it on return so a shared Factory — restart runs stop then start —
+	// can still prompt afterwards.
+	restore := configureStopPrivilege(opts.Factory)
+	defer restore()
+
+	// Acquire the privileged helper now, before the (up to 60s) graceful
+	// shutdown, so an interactive sudo/pkexec prompt for the egress teardown
+	// appears at the start of the command rather than mid-way. Best-effort: on
+	// failure the teardown below just reports the leftover rules.
+	if err := opts.Factory.PreauthorizeEgress(name); err != nil {
+		logging.Debug("could not pre-acquire privilege for egress teardown", "instance", name, "error", err)
+	}
+
 	if state.Active() {
 		// Allow the vmnet-helper teardown (inside stopVM, on macOS ≤15) to prompt for a
 		// password when attached to a terminal, so stop can kill the root-owned helper
@@ -249,22 +263,19 @@ func gracefulStop(ctx context.Context, w io.Writer, be backend.Backend, name str
 	return nil
 }
 
-// cleanupAfterStop tears down egress enforcement and stops the filter/monitor daemons.
+// cleanupAfterStop stops the filter/monitor daemons and tears down egress
+// enforcement. Daemons go first: the VM is already down, so stopping the
+// filters cannot fail open, and it guarantees they are reaped even if the
+// privileged egress teardown is slow or interrupted (e.g. Ctrl-C at a prompt).
 func cleanupAfterStop(ctx context.Context, w io.Writer, opts *Options, inst *config.Instance, name string) {
+	stopDaemons(w, inst, name, false)
+
 	// Tear down egress enforcement (Linux: iptables DNS redirect + nwfilter;
-	// macOS: the per-instance pf anchor) via the egress seam. Privilege is acquired
-	// lazily; how much it may prompt is decided per-platform below. Any unprivileged
-	// resource (e.g. the nwfilter) is removed regardless.
+	// macOS: the per-instance pf anchor) via the egress seam. Whether this may
+	// prompt for a password was decided by configureStopPrivilege in runStop
+	// (TTY-gated; non-TTY runs are best-effort). Any unprivileged resource
+	// (e.g. the nwfilter) is removed regardless.
 	if opts.Factory != nil {
-		// Decide whether egress teardown may prompt for a password. The choice is
-		// platform-specific (see configureStopPrivilege): Linux forces
-		// non-interactive because its escalation paths (setuid helper, root,
-		// external, already-running) are non-interactive, so teardown never blocks;
-		// macOS gates on the TTY so that an interactive `abox stop` can flush the pf
-		// anchor (its only escalation is interactive sudo) while a non-TTY run stays
-		// best-effort. Leaving a stale pf anchor loaded after every stop is the leak
-		// this avoids.
-		configureStopPrivilege(opts.Factory)
 		if be, err := opts.Factory.BackendFor(name); err == nil && be != nil {
 			if ec := be.EgressController(); ec != nil {
 				fmt.Fprintln(w, "Removing egress rules...")
@@ -274,8 +285,6 @@ func cleanupAfterStop(ctx context.Context, w io.Writer, opts *Options, inst *con
 			}
 		}
 	}
-
-	stopDaemons(w, inst, name, false)
 }
 
 // stopDaemons stops the instance's monitor (when enabled, or always if

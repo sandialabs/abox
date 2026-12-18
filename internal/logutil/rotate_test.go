@@ -139,3 +139,111 @@ func TestRotateWriter_Size(t *testing.T) {
 		t.Errorf("Size() = %d, want 5", size)
 	}
 }
+
+func TestRotateWriter_RecoversAfterFailedReopen(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not stop root")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.log")
+
+	w, err := NewRotateWriter(path, RotateConfig{MaxSize: 10, MaxBackups: 3})
+	if err != nil {
+		t.Fatalf("NewRotateWriter failed: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	if _, err := w.Write([]byte("0123456789abc\n")); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	restorePerms := func() {
+		_ = os.Chmod(dir, 0o700)
+		_ = os.Chmod(path, 0o600)
+	}
+	t.Cleanup(restorePerms)
+	// Make the rotation's rename and reopen fail once.
+	if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("lost\n")); err == nil {
+		t.Skip("permission bits did not block the reopen (e.g. CAP_DAC_OVERRIDE)")
+	}
+	restorePerms()
+
+	if _, err := w.Write([]byte("kept\n")); err != nil {
+		t.Fatalf("write after the failure cleared: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "kept") {
+		t.Fatalf("log does not contain the later write: %q", data)
+	}
+}
+
+func TestRotateWriter_WriteAfterCloseFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.log")
+	w, err := NewRotateWriter(path, RotateConfig{MaxSize: 1024, MaxBackups: 3})
+	if err != nil {
+		t.Fatalf("NewRotateWriter failed: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("after close\n")); err == nil {
+		t.Fatal("write after Close succeeded")
+	}
+}
+
+func TestRotateWriter_DoesNotReopenThroughSymlink(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not stop root")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.log")
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := NewRotateWriter(path, RotateConfig{MaxSize: 10, MaxBackups: 3})
+	if err != nil {
+		t.Fatalf("NewRotateWriter failed: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+	if _, err := w.Write([]byte("0123456789abc\n")); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("lost\n")); err == nil {
+		t.Skip("permission bits did not block the reopen (e.g. CAP_DAC_OVERRIDE)")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := w.Write([]byte("redirected\n")); err == nil {
+		t.Fatal("write through a symlinked log path succeeded")
+	}
+	if data, _ := os.ReadFile(target); len(data) != 0 {
+		t.Fatalf("symlink target was written: %q", data)
+	}
+}

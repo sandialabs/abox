@@ -45,6 +45,12 @@ func isReleaseVersion(v string) bool {
 	return releaseVersionRE.MatchString(v) && !strings.Contains(v, "dirty")
 }
 
+// IsReleaseBuild reports whether this binary is a tagged, clean release build,
+// i.e. whether helper version mismatches are enforced (not just warned about).
+func IsReleaseBuild() bool {
+	return isReleaseVersion(version.Version)
+}
+
 // minCommitPrefix is the shortest commit abbreviation accepted as a match for a
 // longer one (`git rev-parse --short` never goes below 7).
 const minCommitPrefix = 7
@@ -86,8 +92,7 @@ func CheckHelperVersion(replyBody string) error {
 	case len(fields) == 1:
 		// Old helper that predates version reporting: replied with a bare "pong".
 		return versionMismatch(fmt.Sprintf("privilege helper is too old to report its version; "+
-			"reinstall the helper with 'make install-helper' (or your package manager) so it matches the CLI (%s)",
-			cliVersion()))
+			"upgrade it so it matches the CLI (%s)", cliVersion()))
 	case len(fields) != 3:
 		return fmt.Errorf("malformed ping reply from privilege helper: %q", replyBody)
 	}
@@ -109,7 +114,7 @@ func CompareHelperVersion(helperVersion, helperCommit string) error {
 	// quoting escapes any control characters (e.g. terminal escapes) before
 	// the string reaches the user's terminal.
 	return versionMismatch(fmt.Sprintf("privilege helper version mismatch: helper is %q (commit %q) but CLI is %s; "+
-		"reinstall the helper with 'make install-helper' (or your package manager) so it matches the CLI",
+		"upgrade or reinstall the helper so it matches the CLI",
 		helperVersion, helperCommit, cliVersion()))
 }
 

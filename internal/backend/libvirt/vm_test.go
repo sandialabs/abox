@@ -266,6 +266,12 @@ func TestVMIsRunningAndState(t *testing.T) {
 		{"crashed", false, backend.VMStateCrashed},
 		{"in shutdown", false, backend.VMStateShutdown},
 		{"gibberish", false, backend.VMStateUnknown},
+		// Guest-initiated S3 suspend and the scheduler states: QEMU is alive,
+		// so these must NOT read as stopped (instance.EnsureStopped refuses
+		// Unknown).
+		{"pmsuspended", false, backend.VMStateUnknown},
+		{"idle", false, backend.VMStateUnknown},
+		{"blocked", false, backend.VMStateUnknown},
 	}
 	for _, tt := range tests {
 		t.Run(tt.state, func(t *testing.T) {

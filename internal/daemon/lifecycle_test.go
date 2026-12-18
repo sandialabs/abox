@@ -129,3 +129,42 @@ func TestSameExe(t *testing.T) {
 		})
 	}
 }
+
+// TestLegacyOwnedRuntimeFile_OwnershipGate: a legacy PID/socket in the shared
+// temp dir is only trusted when it is owned by the caller. A file planted by
+// another local user (or one whose owner cannot be determined) must be
+// ignored, otherwise reclaimLegacyDaemon/stopDaemon would signal the PID it
+// names and delete it.
+func TestLegacyOwnedRuntimeFile_OwnershipGate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("legacy fallback paths assume POSIX temp-dir semantics")
+	}
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(tmp, "no-such-dir"))
+	legacy := filepath.Join(tmp, "abox-dev-dns.pid")
+	if err := os.WriteFile(legacy, []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := LegacyOwnedRuntimeFile("abox-dev-dns.pid"); got != legacy {
+		t.Fatalf("own legacy file = %q, want %q (fixture sanity)", got, legacy)
+	}
+
+	prev := fileOwner
+	t.Cleanup(func() { fileOwner = prev })
+
+	fileOwner = func(os.FileInfo) (int, int, bool) { return os.Getuid() + 1, 0, true }
+	if got := LegacyOwnedRuntimeFile("abox-dev-dns.pid"); got != "" {
+		t.Errorf("foreign-owned legacy file accepted: %q", got)
+	}
+
+	fileOwner = func(os.FileInfo) (int, int, bool) { return 0, 0, false }
+	if got := LegacyOwnedRuntimeFile("abox-dev-dns.pid"); got != "" {
+		t.Errorf("legacy file with unknown owner accepted: %q", got)
+	}
+
+	if got := LegacyOwnedRuntimeFile("abox-absent.pid"); got != "" {
+		t.Errorf("absent legacy file = %q, want \"\"", got)
+	}
+}

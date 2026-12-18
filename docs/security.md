@@ -171,8 +171,10 @@ privileged path — with three mechanisms:
 - **Per-user resource names.** The libvirt domain (`abox-<uid>-<name>`),
   nwfilter (`abox-<uid>-<name>-traffic`), and bridge (`abx-<hash(uid/name)>`)
   are derived from the owning uid, so two users' same-named instances never
-  share an object. Instances created by an older abox are upgraded
-  transparently on their next `abox start`.
+  share an object. libvirt instances created by abox v0.10 or earlier used
+  name-only names; v0.11 refuses them rather than renaming them in place, and
+  they are salvaged with export/remove/import — see
+  [Troubleshooting](troubleshooting.md#pre-v011-instances-libvirt).
 - **Helper-side ownership checks.** The privilege helper authorizes every
   egress request by recomputing the caller's bridge from the socket peer uid
   (see [Privilege Helper](privilege-helper.md)); one user's helper cannot
@@ -192,17 +194,15 @@ that separation must add polkit ACL rules. All users on a shared host should
 run the same abox version — a user on an older abox still creates shared-named
 objects until they upgrade.
 
-**Residual risk — legacy-named bridges:** a bridge still on the pre-multi-user
-name-only scheme cannot be ownership-verified, so the helper allows
-`Remove`/`Verify` on it for any user able to derive the name (audit-logged).
-Until a legacy instance's next `abox start` upgrades it, another local user can
-flush its egress rules (a denial of enforcement, not a redirect — installing
-rules on a legacy bridge is refused). The per-user namespace is prefix-disjoint
-(`abx-` vs `abox-`/`ab-`), so no legacy name — including hash-searched ones —
-can ever target an upgraded instance's bridge. Domain teardown under a legacy
-name (upgrade and `abox remove`) is disk-ownership-verified; legacy *network*
-deletion during `abox remove` is not (the definition is recreated by the
-owner's next start, so the exposure is a transient disconnect, not data loss).
+**Pre-v0.11 instances:** the name-only objects of a libvirt instance created by
+abox v0.10 or earlier (`abox-<name>`, bridge `abox-<name>`/`ab-<hash>`, nwfilter
+`abox-<name>-traffic`) cannot be ownership-verified — any user can derive the
+names. The v0.11 privilege helper therefore refuses every egress request for
+such a bridge, and `abox remove` never deletes their network, nwfilter, or
+firewall rules; it prints the commands instead. It undefines the old domain,
+and `abox export` reads its disk, only after verifying the domain uses the
+instance's own disk. The per-user namespace is prefix-disjoint (`abx-` vs
+`abox-`/`ab-`), so no name-only bridge can target a current instance's bridge.
 
 **Residual risk — VMware vmnet interfaces (experimental backend):** `vmnetN`
 interfaces are shared VMware infrastructure, not derivable from (uid,
@@ -213,6 +213,40 @@ multi-user host, one user can rewrite or flush another user's VMware-instance
 egress rules (including its DNS REDIRECT). The VMware backend is an explicit
 experimental opt-in (`ABOX_BACKEND=vmware`); do not use it on hosts with
 untrusted local users.
+
+**macOS pf anchors.** On macOS, egress is enforced by a pf anchor for each
+instance. The helper names the anchor `abox/u<uid>_<instance>`, taking the uid
+from the socket peer credentials (`LOCAL_PEERCRED`), never from the request.
+That has three consequences:
+
+- **No cross-user loads or flushes.** One user's helper cannot load into or
+  flush another user's anchor.
+- **No subnet hijacking.** Before loading, the helper queries the live
+  `abox/*` anchors. It refuses if any other anchor already has rules keyed on
+  the requested subnet. pf evaluates the `abox/*` children with `quick`
+  first-match, so a second anchor on the same subnet could otherwise pass that
+  guest's traffic to a proxy or DNS port the caller controls. The check fails
+  closed: if the anchors cannot be listed, the load is refused.
+- **Pre-v0.11 anchors are a residual risk.** Anchors from abox v0.10.x are named
+  `abox/<instance>` and carry no owner. The helper never loads into them. It
+  flushes them on any caller's `FlushAnchor` for that instance name, and logs
+  each flush to the audit log.
+
+  Until such an anchor is gone, another local user who can run the helper can
+  flush it. That removes enforcement for that instance until its next start.
+  Once the anchor is flushed, the subnet-claim check no longer sees it, so that
+  user could also load their own anchor for the instance's subnet. The rules in
+  that anchor would redirect the guest's DNS and proxy traffic to filter ports
+  the other user controls, so the risk is interception, not just lost
+  enforcement. The helper does not tie a subnet to the caller's own allocation;
+  it only refuses a subnet that another loaded anchor already claims. A
+  per-user anchor that is already loaded is therefore protected, and a stopped
+  instance's subnet that someone else claims makes its next start fail closed.
+
+  Stop running instances with abox v0.10.x before upgrading (or restart them
+  after) so their rules move to the per-user anchor. On macOS the helper runs via sudo, so this only matters on
+  hosts that grant non-admin users passwordless sudo for `abox
+  privilege-helper`.
 
 ## Input Validation
 

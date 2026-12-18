@@ -2,12 +2,15 @@ package status
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/internal/dnsfilter"
+	"github.com/sandialabs/abox/internal/errhint"
 	"github.com/sandialabs/abox/internal/filterbase"
 	"github.com/sandialabs/abox/internal/httpfilter"
 	"github.com/sandialabs/abox/internal/instance"
@@ -128,10 +131,23 @@ func runStatusJSON(opts *Options, names []string) error {
 	return opts.Exporter.Write(opts.Factory.IO.Out, results)
 }
 
+// legacyState is the state reported for instances this version does not
+// manage (see instance.RequireCurrent).
+const legacyState = "legacy"
+
 func collectStatus(opts *Options, name string) (*statusJSON, error) {
-	inst, _, err := instance.LoadRequired(name)
+	inst, _, err := instance.LoadAny(name)
 	if err != nil {
 		return nil, err
+	}
+	// v0.11 does not manage these instances' host objects; report them as
+	// legacy rather than querying objects under names it no longer uses.
+	if inst.IsPreV011() || inst.HasForeignNames() {
+		return &statusJSON{
+			Name:    name,
+			VM:      vmJSON{State: legacyState, CPUs: inst.CPUs, Memory: inst.Memory},
+			Network: networkJSON{Bridge: inst.Bridge, Subnet: inst.Subnet, Gateway: inst.Gateway},
+		}, nil
 	}
 
 	factory.Ensure(&opts.Factory)
@@ -224,9 +240,24 @@ func securityWarnings(dnsStatus *rpc.DNSStatus, httpStatus *rpc.HTTPStatus) []st
 }
 
 func runStatus(opts *Options, name string) error {
-	inst, paths, err := instance.LoadRequired(name)
+	inst, paths, err := instance.LoadAny(name)
 	if err != nil {
 		return err
+	}
+
+	w := opts.Factory.IO.Out
+	if gateErr := instance.RequireCurrent(inst); gateErr != nil {
+		fmt.Fprintf(w, "=== Instance: %s ===\n\n", name)
+		fmt.Fprintln(w, "[VM]")
+		fmt.Fprintf(w, "  State:    %s\n", legacyState)
+		fmt.Fprintf(w, "  Note:     %v\n", gateErr)
+		if hint, ok := errors.AsType[*errhint.ErrHint](gateErr); ok {
+			for line := range strings.SplitSeq(hint.Hint, "\n") {
+				fmt.Fprintf(w, "            %s\n", line)
+			}
+		}
+		fmt.Fprintf(w, "\n[Paths]\n  Config:      %s\n  Disk:        %s\n", paths.Config, paths.Disk)
+		return nil
 	}
 
 	// Get the backend for this instance
@@ -236,7 +267,6 @@ func runStatus(opts *Options, name string) error {
 		return fmt.Errorf("failed to get backend: %w", err)
 	}
 
-	w := opts.Factory.IO.Out
 	fmt.Fprintf(w, "=== Instance: %s ===\n\n", name)
 
 	printVMSection(w, be, inst, name)

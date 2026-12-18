@@ -98,7 +98,7 @@ func (m *DiskManager) ensureStorageRoot(ctx context.Context, inst *config.Instan
 	if err != nil {
 		return fmt.Errorf("failed to obtain storage provider: %w", err)
 	}
-	if err := enforcer.EnsureStorageRoot(ctx, root, false); err != nil {
+	if err := enforcer.EnsureStorageRoot(ctx, root); err != nil {
 		return fmt.Errorf("failed to prepare storage root: %w", err)
 	}
 	return nil
@@ -176,7 +176,7 @@ func chmodNoFollow(path string, mode os.FileMode) error {
 // every restart, so we skip it. The legitimate repair case — a file the caller
 // still owns whose mode drifted (remount without acl, restore-from-backup) — is
 // unaffected. A file the caller lost that ALSO lost its mode/group is out of
-// scope here and must be repaired by the privileged helper (`abox migrate`), as
+// scope here and must be repaired by hand, as
 // EnsureAccess's doc comment notes. Symlinks are refused (fail closed) like
 // chmodNoFollow. mode varies by call site (diskFileMode vs roFileMode — see
 // chmodNoFollow).
@@ -314,10 +314,8 @@ func (m *DiskManager) EnsureBaseImage(ctx context.Context, inst *config.Instance
 // in that dir afterward. The dir's setgid bit is established once, correctly,
 // by inheritance from its setgid parent at creation time (see prepareDir) and
 // never needs reasserting. If a restore-from-backup dropped the QEMU GROUP off
-// the files OR the dir's setgid bit, that must be repaired by the privileged
-// helper's regroup step (`abox migrate` after a relocation), not here. Regroup
-// covers only the default root; under a custom storage_dir such damage has no
-// abox repair path (see docs/privilege-helper.md).
+// the files OR the dir's setgid bit, abox has no repair path; it must be fixed
+// by hand (see docs/privilege-helper.md).
 func (m *DiskManager) EnsureAccess(ctx context.Context, inst *config.Instance, paths *config.Paths) error {
 	if err := m.ensureStorageRoot(ctx, inst); err != nil {
 		return err

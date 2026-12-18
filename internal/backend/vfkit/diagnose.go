@@ -73,7 +73,44 @@ func diagnoseHostRoute(inst *config.Instance, vmRunning bool) backend.Diagnostic
 		route, routeErr = netroute.RouteForIP(inst.Gateway)
 	}
 	recorded, _ := inst.BackendConfig[config.BackendKeyBridge].(string)
-	return hostRouteDiagnostic(inst.Gateway, iface, ifaceErr, route, routeErr, recorded, inst.Name)
+	d := hostRouteDiagnostic(inst.Gateway, iface, ifaceErr, route, routeErr, recorded, inst.Name)
+	if d.Severity != backend.DiagOK || inst.IPAddress == "" {
+		return d
+	}
+	// The bridge holding the gateway address does not prove host->guest
+	// traffic reaches it: a VPN can install a more specific route (e.g. a /25
+	// via utunN) over part of the subnet while the bridge keeps the gateway IP.
+	// Ask the routing table where the guest's own address goes.
+	guestRoute, guestErr := netroute.RouteForIP(inst.IPAddress)
+	return guestRouteDiagnostic(d, inst.IPAddress, guestRoute, guestErr, inst.Name)
+}
+
+// guestRouteDiagnostic refines an OK host-route result with the routing-table
+// lookup for the guest IP: a route for the guest via any interface other than
+// the live bridge means host traffic to the guest is diverted. A failed lookup
+// leaves the result unchanged (the gateway check already passed and `route
+// get` is advisory here). Pure for testability.
+func guestRouteDiagnostic(d backend.Diagnostic, guestIP string, route netroute.Route, routeErr error, instName string) backend.Diagnostic {
+	if d.Severity != backend.DiagOK {
+		return d
+	}
+	if routeErr != nil {
+		// The gateway check passed but the guest route could not be
+		// verified: cannot-verify is advisory, not a pass.
+		d.Severity = backend.DiagWarn
+		d.Details += fmt.Sprintf(" (could not verify the route to guest %s: %v)", guestIP, routeErr)
+		return d
+	}
+	if route.Interface == "" || route.Interface == d.Details {
+		return d
+	}
+	d.Severity = backend.DiagFail
+	d.Details = fmt.Sprintf("guest %s routed via %s (%s), not bridge %s", guestIP, route.Interface, route.Destination, d.Details)
+	if strings.HasPrefix(route.Interface, "utun") {
+		d.Details += " — a VPN claims part of this subnet"
+	}
+	d.Hint = fmt.Sprintf("a VPN or other route shadows the guest address; disconnect it, or recreate %s with a different --subnet", instName)
+	return d
 }
 
 // hostRouteDiagnostic grades the host-route probe outcome. Pure for
@@ -97,11 +134,14 @@ func hostRouteDiagnostic(gateway, iface string, ifaceErr error, route netroute.R
 	d.Details = iface
 
 	// The bridge recorded at start scopes the per-instance pf rules; drift means
-	// those rules no longer apply to the live interface.
+	// those rules no longer apply to the live interface. In particular the
+	// interface-scoped `block drop quick on <bridge> inet6 all` is the ONLY rule
+	// closing vmnet's NAT66 IPv6 path, so drift leaves guest IPv6 egress
+	// unfiltered: a security failure, not a warning.
 	if recordedBridge != "" && recordedBridge != iface {
-		d.Severity = backend.DiagWarn
-		d.Details = fmt.Sprintf("live bridge %s differs from recorded %s", iface, recordedBridge)
-		d.Hint = fmt.Sprintf("pf rules are scoped to the recorded bridge; run 'abox stop %s && abox start %s' to re-sync", instName, instName)
+		d.Severity = backend.DiagFail
+		d.Details = fmt.Sprintf("live bridge %s differs from recorded %s; the pf IPv6 block no longer applies", iface, recordedBridge)
+		d.Hint = fmt.Sprintf("guest IPv6 egress may be unfiltered; run 'abox restart %s' to re-apply pf rules to the live bridge", instName)
 	}
 	return d
 }

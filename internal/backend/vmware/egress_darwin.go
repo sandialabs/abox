@@ -22,7 +22,7 @@ var (
 // EgressController implements backend.EgressController for the macOS/VMware
 // (Fusion) backend using pfctl — the pf analogue of the iptables controller in
 // egress_default.go. It confines the guest with a per-instance pf anchor
-// (abox/<instance>) whose rules key on the instance's deterministic /24 subnet
+// (abox/u<uid>_<instance>) whose rules key on the instance's deterministic /24 subnet
 // (see firewall.BuildInstanceRules): a DNS rdr to the local dnsfilter, an IPv6
 // block on the VM's vmnet interface, explicit allows for the HTTP-proxy/ICMP,
 // and a terminal default-deny.

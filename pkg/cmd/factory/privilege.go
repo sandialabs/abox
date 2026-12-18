@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/sandialabs/abox/internal/config"
+	"github.com/sandialabs/abox/internal/errhint"
 	"github.com/sandialabs/abox/internal/logging"
 	"github.com/sandialabs/abox/internal/privilege"
 	"github.com/sandialabs/abox/internal/rpc"
@@ -93,7 +94,7 @@ func connectExternalHelper(errOut io.Writer, socketPath, token string) (*Privile
 	if err != nil {
 		return nil, fmt.Errorf("external helper: %w", err)
 	}
-	if err := checkHelperVersion(errOut, version); err != nil {
+	if err := checkHelperVersion(errOut, version, ""); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -262,6 +263,34 @@ func diagnoseHelperAt(path string) (HelperDiagnosis, int) {
 	return diag, 7
 }
 
+// SetuidHelperRemedy says how to bring the setuid helper at path in line with
+// this CLI. Candidates are searched in order and the first usable one wins, so a
+// helper left in /usr/local/bin by `make install-helper` shadows a packaged one
+// in /usr/bin; the remedy names the other usable candidates so that is visible.
+func SetuidHelperRemedy(path string) string {
+	var others []string
+	for _, c := range setuidHelperCandidates {
+		if c == path {
+			continue
+		}
+		if d, _ := diagnoseHelperAt(c); d.OK {
+			others = append(others, c)
+		}
+	}
+	if strings.HasPrefix(path, "/usr/local/") {
+		hint := fmt.Sprintf("%s was installed from source (`make install-helper`): reinstall it from the same checkout as this CLI, or remove it with `sudo rm %s`", path, path)
+		if len(others) > 0 {
+			hint += " so the packaged " + strings.Join(others, ", ") + " is used"
+		}
+		return hint
+	}
+	hint := path + " is the packaged helper: upgrade the abox package so the CLI and helper match"
+	if len(others) > 0 {
+		hint += " (also found: " + strings.Join(others, ", ") + ")"
+	}
+	return hint
+}
+
 // findSetuidHelper checks for an installed setuid abox-helper binary.
 // Returns the path if found and valid, or empty string if not available.
 func findSetuidHelper() string {
@@ -278,16 +307,23 @@ func findSetuidHelper() string {
 // configured via ABOX_PRIVILEGE_SOCKET) and pings it, without adopting it for
 // privileged work. Read-only and bounded by HelperPingTimeout; used by
 // diagnostic callers (doctor).
+//
+// It applies the same version check as adopting the helper
+// (connectExternalHelper), so a helper that real use would refuse is not
+// reported healthy. Unlike adoption, a dev-build skew is returned rather than
+// printed: the error is then a *privilege.HelperVersionWarning, which callers
+// can grade as advisory.
 func PingExternalHelper(socketPath, token string) error {
 	if err := validateExternalSocketPath(socketPath); err != nil {
 		return fmt.Errorf("invalid external helper socket: %w", err)
 	}
 
-	conn, _, err := dialAndPingHelper(socketPath, token)
+	conn, version, err := dialAndPingHelper(socketPath, token)
 	if err != nil {
 		return err
 	}
-	return conn.Close()
+	_ = conn.Close()
+	return privilege.CheckHelperVersion(version)
 }
 
 // isGroupAbox checks if a GID belongs to the "abox" group.
@@ -324,16 +360,30 @@ func buildSudoPkexecCmd(h *PrivilegeHelper, helperSubcmdArgs []string) *exec.Cmd
 
 // checkHelperVersion runs privilege.CheckHelperVersion, printing a dev-build
 // skew warning to errOut (stderr if nil) instead of failing on it.
-func checkHelperVersion(errOut io.Writer, replyBody string) error {
+func checkHelperVersion(errOut io.Writer, replyBody, setuidPath string) error {
 	err := privilege.CheckHelperVersion(replyBody)
+	if err == nil {
+		return nil
+	}
 	if w, ok := errors.AsType[*privilege.HelperVersionWarning](err); ok {
 		if errOut == nil {
 			errOut = os.Stderr
 		}
 		fmt.Fprintf(errOut, "Warning: %s\n", w)
+		if setuidPath != "" {
+			fmt.Fprintf(errOut, "  %s\n", SetuidHelperRemedy(setuidPath))
+		}
 		return nil
 	}
-	return err
+	if setuidPath == "" {
+		return err
+	}
+	// Name which helper binary was used: with both /usr/local/bin and /usr/bin
+	// installed, the stale one is otherwise impossible to tell apart.
+	return &errhint.ErrHint{
+		Err:  fmt.Errorf("setuid helper %s: %w", setuidPath, err),
+		Hint: SetuidHelperRemedy(setuidPath),
+	}
 }
 
 // cleanStalePrivilegeSockets removes orphaned privilege helper sockets.
@@ -383,6 +433,7 @@ func (h *PrivilegeHelper) start() error {
 	helperSubcmdArgs := []string{"--socket", h.socketPath, "--allowed-uid", ourUID}
 
 	var cmd *exec.Cmd
+	setuidPath := "" // the setuid helper spawned, if any; named in version errors
 	if os.Geteuid() == 0 {
 		// Already root: use abox privilege-helper subcommand directly
 		aboxPath, err := privilege.FindAboxBinary()
@@ -390,7 +441,7 @@ func (h *PrivilegeHelper) start() error {
 			return fmt.Errorf("failed to find abox binary: %w", err)
 		}
 		cmd = exec.Command(aboxPath, append([]string{"privilege-helper"}, helperSubcmdArgs...)...)
-	} else if setuidPath := findSetuidHelper(); setuidPath != "" {
+	} else if setuidPath = findSetuidHelper(); setuidPath != "" {
 		// Setuid helper available: spawn directly without sudo/pkexec.
 		// No --allowed-uid: the setuid binary uses os.Getuid() (unforgeable).
 		logging.Debug("using setuid helper", "path", setuidPath)
@@ -453,7 +504,7 @@ func (h *PrivilegeHelper) start() error {
 	}
 	h.conn = conn
 	h.client = rpc.NewEgressClientWithToken(conn, h.token)
-	if err := checkHelperVersion(h.errOut, version); err != nil {
+	if err := checkHelperVersion(h.errOut, version, setuidPath); err != nil {
 		h.cleanup()
 		return err
 	}

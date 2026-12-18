@@ -56,6 +56,18 @@ func TestSecuritySummary_SecretInjectionsAloneFlagged(t *testing.T) {
 	}
 }
 
+// TestSecuritySummary_SubnetAloneFlagged ensures an explicit subnet alone
+// triggers the trust gate: it decides which host-reachable range is routed to
+// the guest bridge.
+func TestSecuritySummary_SubnetAloneFlagged(t *testing.T) {
+	b := DefaultBoxfile()
+	b.Subnet = "192.168.1.0/24"
+	got := strings.Join(SecuritySummary(b), "\n")
+	if !strings.Contains(got, "subnet") || !strings.Contains(got, "192.168.1.0/24") {
+		t.Errorf("an explicit subnet must be flagged with its value; got %q", got)
+	}
+}
+
 // TestSecuritySummary_DNSUpstreamAloneFlagged ensures a custom upstream DNS alone
 // triggers the trust gate.
 func TestSecuritySummary_DNSUpstreamAloneFlagged(t *testing.T) {

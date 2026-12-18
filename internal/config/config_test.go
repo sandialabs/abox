@@ -94,44 +94,6 @@ func TestLegacyBridgeName(t *testing.T) {
 	}
 }
 
-func TestResolvedNames(t *testing.T) {
-	uid := os.Getuid()
-
-	// An instance whose recorded bridge matches the current (uid, name)
-	// derivation is on the per-user scheme and resolves per-user names.
-	current := &Instance{Name: "dev", Bridge: GenerateBridgeName(uid, "dev")}
-	if !current.UsesCurrentNames() {
-		t.Error("instance with uid-derived bridge should use current names")
-	}
-	if got, want := current.ResolvedVMName(), DomainNameFor(uid, "dev"); got != want {
-		t.Errorf("ResolvedVMName() = %q, want %q", got, want)
-	}
-	if got, want := current.ResolvedFilterName(), FilterNameFor(uid, "dev"); got != want {
-		t.Errorf("ResolvedFilterName() = %q, want %q", got, want)
-	}
-
-	// A legacy instance (name-only bridge, created by an older abox) keeps
-	// resolving the legacy names until its next start upgrades it.
-	legacy := &Instance{Name: "dev", Bridge: "abox-dev"}
-	if legacy.UsesCurrentNames() {
-		t.Error("instance with legacy bridge should not use current names")
-	}
-	if got := legacy.ResolvedVMName(); got != "abox-dev" {
-		t.Errorf("legacy ResolvedVMName() = %q, want %q", got, "abox-dev")
-	}
-	if got := legacy.ResolvedFilterName(); got != "abox-dev-traffic" {
-		t.Errorf("legacy ResolvedFilterName() = %q, want %q", got, "abox-dev-traffic")
-	}
-
-	// A bridge recorded under a DIFFERENT uid (copied instance dir) is not
-	// "current" either — the copy must be re-created under the new owner's names
-	// rather than silently driving the original owner's objects.
-	foreign := &Instance{Name: "dev", Bridge: GenerateBridgeName(uid+1, "dev")}
-	if foreign.UsesCurrentNames() {
-		t.Error("bridge recorded under another uid must not count as current")
-	}
-}
-
 func TestDomainAndFilterNameFor(t *testing.T) {
 	if got := DomainNameFor(1000, "dev"); got != "abox-1000-dev" {
 		t.Errorf("DomainNameFor = %q, want abox-1000-dev", got)
@@ -1142,5 +1104,33 @@ func TestPrivateRuntimeDir_PrefersRuntimeDir(t *testing.T) {
 	}
 	if dir != runtime {
 		t.Errorf("PrivateRuntimeDir = %q, want the runtime dir %q", dir, runtime)
+	}
+}
+
+func TestIsPreV011AndHasForeignNames(t *testing.T) {
+	uid := os.Getuid()
+	tests := []struct {
+		name        string
+		inst        Instance
+		wantPre     bool
+		wantForeign bool
+	}{
+		{"v0.10 libvirt", Instance{Name: "dev", Backend: "libvirt", Bridge: LegacyBridgeName("dev")}, true, false},
+		{"v0.10 libvirt long name", Instance{Name: "a-very-long-instance-name", Backend: "libvirt", Bridge: LegacyBridgeName("a-very-long-instance-name")}, true, false},
+		{"v0.11 libvirt", Instance{Name: "dev", Backend: "libvirt", Bridge: GenerateBridgeName(uid, "dev")}, false, false},
+		{"other uid", Instance{Name: "dev", Backend: "libvirt", Bridge: GenerateBridgeName(uid+1, "dev")}, false, true},
+		{"vfkit name-only", Instance{Name: "dev", Backend: "vfkit", Bridge: LegacyBridgeName("dev")}, false, false},
+		{"vmware name-only", Instance{Name: "dev", Backend: "vmware", Bridge: LegacyBridgeName("dev")}, false, false},
+		{"vmware other", Instance{Name: "dev", Backend: "vmware", Bridge: "vmnet3"}, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.inst.IsPreV011(); got != tt.wantPre {
+				t.Errorf("IsPreV011() = %v, want %v", got, tt.wantPre)
+			}
+			if got := tt.inst.HasForeignNames(); got != tt.wantForeign {
+				t.Errorf("HasForeignNames() = %v, want %v", got, tt.wantForeign)
+			}
+		})
 	}
 }

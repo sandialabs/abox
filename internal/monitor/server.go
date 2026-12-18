@@ -242,6 +242,11 @@ func (s *Server) Stop() {
 	})
 }
 
+// Done is closed once Stop has begun, including a Stop requested over RPC.
+func (s *Server) Done() <-chan struct{} {
+	return s.shutdown
+}
+
 // Status implements the Monitor RPC service.
 func (s *Server) Status(ctx context.Context, req *rpc.Empty) (*rpc.MonitorStatus, error) {
 	logging.Audit("monitor status requested", "action", logging.ActionMonitorStatus, "socket", s.rpcSocketPath)

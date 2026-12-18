@@ -49,7 +49,7 @@ func NewCmdView(f *factory.Factory, runF func(*Options) error) *cobra.Command {
 }
 
 func runView(opts *Options, name string) error {
-	inst, _, err := instance.LoadRequired(name)
+	inst, _, err := instance.LoadAny(name)
 	if err != nil {
 		return err
 	}

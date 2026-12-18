@@ -157,138 +157,53 @@ func TestResolveQEMUGroupGIDPrefersQemuConf(t *testing.T) {
 	}
 }
 
-// TestRegroupSubtreeConfinedAndRefusesSymlinkEscape verifies the regroup walk is
-// confined to the caller's own subtree: it chgrps/chmods entries INSIDE the root
-// (dirs setgid, files group-readable) and, for a symlink pointing OUTSIDE the
-// root, chowns the link in place (lchown) without following it — so the walk can
-// never chmod a file outside the subtree. It runs unprivileged by regrouping to
-// the caller's own uid/gid.
-func TestRegroupSubtreeConfinedAndRefusesSymlinkEscape(t *testing.T) {
-	uid, gid := os.Getuid(), os.Getgid()
+// TestEnsureSharedSubdirsRefusesForeignOwnedSubdir verifies the default-root
+// path no longer hands a directory to the caller regardless of its owner: an
+// existing "instances"/"base" not owned by the caller (e.g. one renamed into the
+// caller-writable root) is refused, not chowned. Simulated unprivileged by
+// asking for a uid other than the directory's real owner.
+func TestEnsureSharedSubdirsRefusesForeignOwnedSubdir(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "instances"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := ensureSharedSubdirs(root, os.Getuid()+1, os.Getgid())
+	if err == nil || !strings.Contains(err.Error(), "owned by uid") {
+		t.Fatalf("ensureSharedSubdirs error = %v, want a foreign-owner refusal", err)
+	}
+}
 
-	root := filepath.Join(t.TempDir(), "uid")
-	if err := os.MkdirAll(filepath.Join(root, "instances", "dev"), 0o700); err != nil {
+// TestEnsureSharedSubdirsCreatesAndConverges verifies the subdirs are created
+// when absent and converged (setgid, owner kept) when already caller-owned.
+func TestEnsureSharedSubdirsCreatesAndConverges(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "base"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	disk := filepath.Join(root, "instances", "dev", "disk.qcow2")
-	if err := os.WriteFile(disk, []byte("d"), 0o600); err != nil {
-		t.Fatal(err)
+	if err := ensureSharedSubdirs(root, os.Getuid(), os.Getgid()); err != nil {
+		t.Fatalf("ensureSharedSubdirs: %v", err)
 	}
-	// A read-only sibling (base image) — must gain group-read only, NOT write.
-	base := filepath.Join(root, "instances", "dev", "base.qcow2")
-	if err := os.WriteFile(base, []byte("b"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// A file OUTSIDE the subtree, with a symlink to it planted INSIDE. Its mode
-	// must be untouched by the walk (regroup must not follow the link).
-	outsideDir := t.TempDir()
-	outside := filepath.Join(outsideDir, "secret")
-	if err := os.WriteFile(outside, []byte("s"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(root, "instances", "dev", "link")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := regroupSubtree(root, uid, gid); err != nil {
-		t.Fatalf("regroupSubtree: %v", err)
-	}
-
-	// Dirs inside the subtree are setgid.
-	for _, d := range []string{root, filepath.Join(root, "instances"), filepath.Join(root, "instances", "dev")} {
-		info, err := os.Stat(d)
+	for _, sub := range sharedStorageSubdirs {
+		info, err := os.Stat(filepath.Join(root, sub))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode()&os.ModeSetgid == 0 {
-			t.Errorf("dir %s not setgid after regroup: %v", d, info.Mode())
+		if info.Mode()&os.ModeSetgid == 0 || info.Mode().Perm() != 0o750 {
+			t.Errorf("%s mode = %v, want setgid 0750", sub, info.Mode())
 		}
 	}
-	// The disk gained group-read+WRITE (owner bits preserved), no others: it is
-	// the writable CoW layer, and libvirt's pre-start accessibility check runs
-	// before dynamic_ownership chowns it to the QEMU user — see regroupFile.
-	info, err := os.Stat(disk)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm()&0o060 != 0o060 {
-		t.Errorf("disk %v missing group-read+write after regroup", info.Mode().Perm())
-	}
-	if info.Mode().Perm()&0o007 != 0 {
-		t.Errorf("disk %v grants access to others", info.Mode().Perm())
-	}
-	// The read-only sibling gained group-read ONLY, no write.
-	binfo, err := os.Stat(base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if binfo.Mode().Perm()&0o040 == 0 {
-		t.Errorf("base %v missing group-read after regroup", binfo.Mode().Perm())
-	}
-	if binfo.Mode().Perm()&0o020 != 0 {
-		t.Errorf("base %v should not gain group-write after regroup", binfo.Mode().Perm())
-	}
-	if binfo.Mode().Perm()&0o007 != 0 {
-		t.Errorf("base %v grants access to others", binfo.Mode().Perm())
-	}
-	// The out-of-subtree target's mode must be UNCHANGED (walk did not follow the link).
-	oinfo, err := os.Stat(outside)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if oinfo.Mode().Perm() != 0o600 {
-		t.Errorf("out-of-subtree file mode = %o, want 600 (regroup must not follow the symlink)", oinfo.Mode().Perm())
-	}
 }
 
-// TestRegroupSubtreeRefusesHardlink verifies the hardlink guard: os.Root confines
-// symlink/".." traversal but NOT hardlinks (a real entry whose inode may live
-// outside the subtree). A caller-planted hardlink to an out-of-tree file must be
-// refused so the root-run chown/chmod cannot reach that inode.
-func TestRegroupSubtreeRefusesHardlink(t *testing.T) {
-	uid, gid := os.Getuid(), os.Getgid()
-
-	root := filepath.Join(t.TempDir(), "uid")
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	// A file outside the subtree, hard-linked INTO it. The link must be on the
-	// same filesystem as the subtree, so create the target under the same TempDir.
-	outside := filepath.Join(filepath.Dir(root), "secret")
-	if err := os.WriteFile(outside, []byte("s"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	hl := filepath.Join(root, "hardlink.qcow2")
-	if err := os.Link(outside, hl); err != nil {
-		t.Skipf("cannot create hardlink (fs restriction): %v", err)
-	}
-
-	err := regroupSubtree(root, uid, gid)
-	if err == nil {
-		t.Fatal("regroupSubtree must refuse a file with extra hard links")
-	}
-	if !strings.Contains(err.Error(), "hard link") {
-		t.Errorf("error = %q, want a hard-link refusal", err)
-	}
-	// The out-of-subtree target's mode must be UNCHANGED.
-	oinfo, err := os.Stat(outside)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if oinfo.Mode().Perm() != 0o600 {
-		t.Errorf("out-of-subtree target mode = %o, want 600 (regroup must not touch a hardlink target)", oinfo.Mode().Perm())
-	}
-}
-
-// TestEnsureStorageRootCallerOwnedRefusesRegroup verifies regroup (a recursive
-// chown used only by `abox migrate`) is never applied to a user-chosen root.
-func TestEnsureStorageRootCallerOwnedRefusesRegroup(t *testing.T) {
+// TestEnsureStorageRootRefusesRegroup verifies regroup (a recursive chown that
+// only `abox migrate` used, removed in v0.11) is refused from an outdated
+// client, for the default root and a user-chosen root alike.
+func TestEnsureStorageRootRefusesRegroup(t *testing.T) {
 	s := &EgressServer{allowedUID: os.Getuid()}
-	_, err := s.EnsureStorageRoot(context.Background(), &rpc.EnsureStorageRootReq{Path: t.TempDir(), Regroup: true})
-	if err == nil || !strings.Contains(err.Error(), "regroup") {
-		t.Fatalf("EnsureStorageRoot(custom, regroup) error = %v, want a regroup refusal", err)
+	for _, path := range []string{t.TempDir(), filepath.Join(libvirtImagesParent, strconv.Itoa(os.Getuid()))} {
+		_, err := s.EnsureStorageRoot(context.Background(), &rpc.EnsureStorageRootReq{Path: path, Regroup: true})
+		if err == nil || !strings.Contains(err.Error(), "regroup is no longer supported") {
+			t.Fatalf("EnsureStorageRoot(%q, regroup) error = %v, want a regroup refusal", path, err)
+		}
 	}
 }
 

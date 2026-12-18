@@ -74,6 +74,26 @@ Results are graded pass (`✓`), fail (`✗`), or warn (`⚠`, advisory). `abox 
    lscpu | grep Virtualization
    ```
 
+### VM Is Paused
+
+**Symptoms:**
+- `abox list` or `abox status` shows the instance as `paused`
+- `abox ssh` fails with "instance is paused"
+
+QEMU pauses a guest when a disk write fails, most often because the host disk is
+full (`abox status` and `abox doctor` show the reason, e.g. `I/O error`).
+
+- Free space on the filesystem holding the instance's disk
+  (`abox status dev` shows the disk path), then run `abox start dev` to resume
+  it. If it pauses again right away, the disk is still full.
+- `abox stop dev` resumes the guest so it can shut down cleanly, and
+  force-stops it if it cannot be resumed.
+- `abox export`, `abox snapshot add`, and `abox snapshot revert` refuse a paused
+  (or shutting-down) VM, because QEMU still holds the disk open; `abox prune`
+  skips it.
+
+The VMware backend does not report paused VMs.
+
 ### DNS Not Working
 
 **Symptoms:**
@@ -103,7 +123,9 @@ Results are graded pass (`✓`), fail (`✗`), or warn (`⚠`, advisory). `abox 
 
 3. **Check iptables rules:**
    ```bash
-   sudo iptables -t nat -L PREROUTING -n | grep abox
+   abox status dev | grep Bridge                       # the instance's abx-… bridge
+   sudo iptables -t nat -S PREROUTING | grep -- '-i abx-'
+   sudo iptables -S | grep ABOX
    ```
 
 4. **Verify allowlist has entries:**
@@ -254,6 +276,62 @@ or its network didn't come up.
    # Press Enter to see login prompt
    # Ctrl+] to exit
    ```
+
+### SSH Refused or Host Key Changed After a Hard Stop
+
+**Symptoms:**
+- `abox ssh dev` fails with `Connection refused` on every start, after the
+  instance was force-stopped (`abox stop --force`) or the host crashed shortly
+  after its first boot
+- or `abox ssh dev` fails with `REMOTE HOST IDENTIFICATION HAS CHANGED!`
+
+**Cause:** The guest writes its SSH host keys on first boot. A hard power-off
+before they reach disk leaves the key files present but empty, and sshd then
+exits with "no hostkeys available". abox keeps keys stable across starts, so
+cloud-init never regenerates a key file that exists.
+
+**Fix:** abox repairs this automatically on the next start: a cloud-init
+`bootcmd` replaces empty host keys and restarts sshd. Instances started with an
+older abox pick the repair up on their next start:
+
+```bash
+abox restart dev
+```
+
+The repaired guest has a **new** host key. If you had connected to the
+instance before the crash, ssh refuses the new key with `REMOTE HOST
+IDENTIFICATION HAS CHANGED!`. Since you know why the key changed, clear the
+instance's pinned key and connect again:
+
+```bash
+rm ~/.local/share/abox/instances/dev/known_hosts
+abox ssh dev
+```
+
+### Guest Unreachable After a Hard Stop (AlmaLinux / RHEL)
+
+**Symptoms:** after `abox stop --force` (or a host crash) shortly after an
+instance's **first** boot, the next `abox start` reports `not yet reachable`,
+`abox ssh` fails with `No route to host`, and a graceful `abox stop` times out.
+The guest is in an emergency shell; its console shows
+`XFS (vda4): log mount/recovery failed: error -117`.
+
+**Cause:** on first boot cloud-init grows the root filesystem to the disk size.
+Until XFS writes the grown superblock back, the change exists only in its
+journal, and the RHEL 8/9 kernels cannot replay that journal after a power-off.
+abox flushes the root filesystem at the start of cloud-init's final stage and
+syncs every first-boot write at its end, so only a hard stop before the
+instance's first boot finishes (typically its first half-minute) can hit this
+or the related symptom of cloud-init crashing on later boots with
+`ssl.SSLError: [X509] no certificate or crl found` (an emptied CA bundle).
+
+**Fix:** let first boot finish before force-stopping a new instance (a plain
+`abox stop` is always safe). An instance already in this state cannot mount its
+root disk; recreate it, or restore a snapshot taken before the hard stop:
+
+```bash
+abox remove --force dev && abox create dev ...
+```
 
 ### Permission Denied Errors
 
@@ -445,8 +523,9 @@ backend only; the macOS/vfkit backend does not support monitoring.)
 
 abox keeps its daemon sockets and PID files in the per-user runtime directory
 (`XDG_RUNTIME_DIR`, else `/run/user/<uid>`). When neither exists — common in
-containers, cron jobs, or non-systemd sessions — it falls back to a private
-per-user directory `$TMPDIR/abox-<uid>` (mode 0700). If another user squatted
+containers, cron jobs, or non-systemd sessions — it uses `$TMPDIR` itself when
+that directory is private to the user (the macOS default), and otherwise falls
+back to a private per-user directory `$TMPDIR/abox-<uid>` (mode 0700). If another user squatted
 that name (a symlink, or a directory they own), abox refuses to start daemons
 there rather than sharing socket paths (path-only commands such as `abox list`
 keep working). Set `XDG_RUNTIME_DIR` to a directory you own:
@@ -457,6 +536,57 @@ export XDG_RUNTIME_DIR=$HOME/.run && mkdir -p -m 700 "$XDG_RUNTIME_DIR"
 
 (Removing the squatted entry also works, but under a sticky-bit `/tmp` only its
 owner or root can delete it.)
+
+### Pre-v0.11 Instances (libvirt)
+
+libvirt instances created by abox v0.10.x and earlier use shared, name-only
+libvirt names (`abox-<name>`). v0.11 uses per-user names (see
+[Security Model](security.md#multi-user-hosts)) and does not rename old
+instances in place: `abox start`, `stop`, `ssh` and the other commands refuse
+them, and `abox list` shows them as `legacy`. Salvage one with export, remove,
+and import — no older abox is needed:
+
+```bash
+virsh -c qemu:///system shutdown abox-dev   # only if its VM is still running
+abox config view dev                        # note settings to re-apply later
+abox export dev                             # writes dev.abox.tar.gz
+abox remove dev
+abox import dev.abox.tar.gz
+```
+
+Things to know before exporting:
+
+- **Snapshots are not carried over.** Export copies the disk's current state.
+  To keep a snapshot's state, revert to it first with
+  `virsh -c qemu:///system snapshot-revert abox-dev <snapshot>`.
+- **Settings are not carried over.** Import restores the disk, SSH keys,
+  allowlist, CPUs, and memory, but not the DNS upstream, filter options, the
+  monitor, mounts, or forwards. Re-apply them after importing (for example
+  `abox config edit --upstream`, `abox mount`, `abox forward`).
+- **Instances untouched since v0.9** still on the root-owned
+  `/var/lib/libvirt/images/abox/instances` storage cannot be exported by v0.11:
+  run `abox migrate <name>` with abox v0.10.x first.
+
+`abox remove` on a pre-v0.11 instance deletes its own data and its VM (only
+after verifying the VM uses this instance's disk). Its network, nwfilter, and
+host firewall rules use names any user could derive, so it leaves them in place
+and prints the commands to remove them. They are inert once the instance is
+gone — v0.11 never creates bridges under the old names — so cleaning them up
+is optional:
+
+```bash
+virsh -c qemu:///system net-destroy abox-dev && virsh -c qemu:///system net-undefine abox-dev
+virsh -c qemu:///system nwfilter-undefine abox-dev-traffic
+# firewall chains: the exact names are printed by `abox remove`
+sudo iptables -S | grep ABOX
+sudo iptables -t nat -S PREROUTING | grep -- '-i abox-dev '
+```
+
+**macOS:** vfkit instance names did not change, so v0.10 instances keep
+working. A pf anchor left by a v0.10 VM that was running during the upgrade
+(`abox/<name>` instead of `abox/u<uid>_<name>`) can block the instance's next
+start with "subnet ... is already governed by pf anchor". Stop the instance, or
+flush the anchor with `sudo pfctl -a abox/<name> -F all`, then start again.
 
 ## Log Locations
 

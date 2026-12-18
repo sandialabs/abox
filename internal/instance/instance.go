@@ -10,9 +10,23 @@ import (
 	"github.com/sandialabs/abox/internal/errhint"
 )
 
-// LoadRequired checks that an instance exists and loads its configuration.
-// Returns an error if the instance does not exist.
+// LoadRequired checks that an instance exists, loads its configuration, and
+// refuses instances this version does not manage (see RequireCurrent).
 func LoadRequired(name string) (*config.Instance, *config.Paths, error) {
+	inst, paths, err := LoadAny(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := RequireCurrent(inst); err != nil {
+		return nil, nil, err
+	}
+	return inst, paths, nil
+}
+
+// LoadAny is LoadRequired without the RequireCurrent gate. Only the salvage
+// path (export, remove) and read-only commands (status, config view, doctor,
+// listings) use it, so a pre-v0.11 instance stays inspectable and removable.
+func LoadAny(name string) (*config.Instance, *config.Paths, error) {
 	if !config.Exists(name) {
 		return nil, nil, fmt.Errorf("instance %q does not exist", name)
 	}
@@ -50,12 +64,19 @@ func LoadRunning(name string, vm backend.VMManager) (*config.Instance, *config.P
 	return inst, paths, nil
 }
 
-// EnsureStopped errors (with a stop hint) while the instance's VM is still
-// active (running, paused, or mid-shutdown). Commands that archive, move, or
-// snapshot the disk call this before touching storage.
+// EnsureStopped errors (with a stop hint) unless the instance's VM is
+// positively known to be halted (stopped or crashed). Commands that archive,
+// move, or snapshot the disk call this before touching storage, so it fails
+// closed: an unknown state (a guest-initiated pmsuspended, a failed state
+// query) may still have QEMU holding the disk open and is refused too.
 func EnsureStopped(vm backend.VMManager, name string) error {
+	state := backend.EffectiveState(vm, name)
+	if state.Halted() {
+		return nil
+	}
 	var detail string
-	switch state := backend.EffectiveState(vm, name); state { //nolint:exhaustive // non-active states fall through to the default
+	hint := "Stop it first: abox stop " + name
+	switch state { //nolint:exhaustive // halted states returned above
 	case backend.VMStatePaused:
 		detail = PauseDetail(vm, name)
 	case backend.VMStateShutdown:
@@ -63,11 +84,12 @@ func EnsureStopped(vm backend.VMManager, name string) error {
 	case backend.VMStateRunning:
 		detail = "running"
 	default:
-		return nil
+		detail = "in an unknown state (could not confirm it is stopped)"
+		hint = "Check the VM state (libvirt: `virsh -c qemu:///system domstate --reason <domain>`; a guest-suspended VM shows \"pmsuspended\") and make sure it is shut off before retrying."
 	}
 	return &errhint.ErrHint{
 		Err:  fmt.Errorf("instance %q is %s", name, detail),
-		Hint: "Stop it first: abox stop " + name,
+		Hint: hint,
 	}
 }
 

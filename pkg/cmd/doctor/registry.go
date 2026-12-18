@@ -2,11 +2,13 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/config"
+	"github.com/sandialabs/abox/internal/errhint"
 	"github.com/sandialabs/abox/internal/instance"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 )
@@ -103,7 +105,6 @@ var allChecks = []check{
 	{phase: phaseHost, run: one(checkBridgeActive)},
 	{phase: phaseHost, run: one(checkVMIP)},
 	{phase: phaseHost, run: one(func(st *runState) CheckResult { return checkHostDiskSpace(st.paths) })},
-	{phase: phaseHost, run: one(checkDiskLocation)},
 	{phase: phaseHost, run: checkPrivilegeHelper},
 	{phase: phaseHost, run: one(checkSubnetUniqueness)},
 	{phase: phaseHost, run: backendHostDiagnostics},
@@ -208,7 +209,7 @@ func sshGated(name string, fn func(*runState) CheckResult) func(*runState) Check
 // else depends on it, so a failure aborts the run.
 func checkConfig(st *runState) []CheckResult {
 	var err error
-	st.inst, st.paths, err = instance.LoadRequired(st.name)
+	st.inst, st.paths, err = instance.LoadAny(st.name)
 	result := CheckResult{Name: CheckNameConfig, Passed: err == nil}
 	if err != nil {
 		result.Details = err.Error()
@@ -254,29 +255,28 @@ func checkConfig(st *runState) []CheckResult {
 	return results
 }
 
-// checkResourceNames flags an instance still on the legacy resource-name
-// scheme. An instance created by an older abox derives its host-global object
-// names (domain/bridge/nwfilter) from the instance name alone, so on a shared
-// host it can collide with another user's same-named instance. `abox start`
-// upgrades it transparently; this check just surfaces the pending upgrade. Only
-// meaningful on backends that namespace per user (libvirt) — the single-user
-// macOS backends contribute nothing.
+// checkResourceNames fails an instance this version does not manage: a libvirt
+// instance created by abox v0.10 or earlier (old shared resource names), or one
+// whose per-user names belong to another uid. Every later check would describe
+// objects v0.11 never touches, so a failure aborts the run.
 func checkResourceNames(st *runState) []CheckResult {
-	if _, upgrades := st.be.(backend.ResourceNameUpgrader); !upgrades {
-		return nil
+	err := instance.RequireCurrent(st.inst)
+	if err != nil {
+		st.aborted = true
+		st.loadErr = err
 	}
-	return []CheckResult{resourceNamesResult(st.inst.UsesCurrentNames(), st.name)}
+	return []CheckResult{resourceNamesResult(err)}
 }
 
-// resourceNamesResult grades the naming scheme. A pending upgrade is advisory,
-// not a fault — the next `abox start` performs it automatically — so it warns
-// (doctor still exits 0) rather than failing. Pure for testability.
-func resourceNamesResult(onCurrent bool, instName string) CheckResult {
-	result := CheckResult{Name: CheckNameNames, Passed: onCurrent}
-	if !onCurrent {
-		result.Warn = true
-		result.Details = "instance uses the legacy shared-name scheme"
-		result.Hint = fmt.Sprintf("run 'abox start %s' to upgrade it to per-user names", instName)
+// resourceNamesResult grades the RequireCurrent verdict. Pure for testability.
+func resourceNamesResult(err error) CheckResult {
+	result := CheckResult{Name: CheckNameNames, Passed: err == nil}
+	if err != nil {
+		result.Details = err.Error()
+		if hint, ok := errors.AsType[*errhint.ErrHint](err); ok {
+			result.Details = hint.Err.Error()
+			result.Hint = hint.Hint
+		}
 	}
 	return result
 }
@@ -340,19 +340,6 @@ func checkVMIP(st *runState) CheckResult {
 	result.Passed = true
 	result.Details = ip
 	st.vmIP = ip
-	return result
-}
-
-// checkDiskLocation flags instances whose disk predates de-privileged storage.
-// Such disks live under the root-owned LibvirtImagesDir, which abox can no
-// longer manage unprivileged (qemu-img/RemoveAll run as the user).
-func checkDiskLocation(st *runState) CheckResult {
-	result := CheckResult{Name: CheckNameDiskLocation, Passed: true, Details: st.paths.DiskDir}
-	if config.IsLegacyStorage(st.inst, st.paths) {
-		result.Passed = false
-		result.Details = "disk is in the legacy root-owned location " + config.LibvirtImagesDir
-		result.Hint = "this disk predates de-privileged storage and can't be managed unprivileged; run `abox migrate " + st.inst.Name + "` to move it under " + config.LibvirtStorageDir()
-	}
 	return result
 }
 

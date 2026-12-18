@@ -109,26 +109,36 @@ func readValue(opts *Options) (string, error) {
 		return "", errors.New("provide exactly one of --from-file, --from-env, or --stdin")
 	}
 
+	var value string
 	switch {
 	case opts.FromFile != "":
 		b, err := os.ReadFile(opts.FromFile)
 		if err != nil {
 			return "", fmt.Errorf("failed to read secret file: %w", err)
 		}
-		return trimTrailingNewline(string(b)), nil
+		value = string(b)
 	case opts.FromEnv != "":
 		v, ok := os.LookupEnv(opts.FromEnv)
 		if !ok {
 			return "", fmt.Errorf("environment variable %q is not set", opts.FromEnv)
 		}
-		return v, nil
+		value = v
 	default: // --stdin
 		b, err := io.ReadAll(opts.Factory.IO.In)
 		if err != nil {
 			return "", fmt.Errorf("failed to read secret from stdin: %w", err)
 		}
-		return trimTrailingNewline(string(b)), nil
+		value = string(b)
 	}
+	value = trimTrailingNewline(value)
+
+	// Stored values are injected as HTTP header values. One containing a control
+	// character (e.g. an embedded newline) would be silently degraded to a strip
+	// rule when the HTTP filter starts, so reject it here where the user can see it.
+	if err := validation.ValidateHTTPHeaderValue(value); err != nil {
+		return "", fmt.Errorf("secret value cannot be used as an HTTP header value: %w", err)
+	}
+	return value, nil
 }
 
 // trimTrailingNewline removes a single trailing newline (and optional CR) so a
