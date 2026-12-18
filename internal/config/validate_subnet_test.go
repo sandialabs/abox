@@ -3,13 +3,17 @@ package config
 import (
 	"strings"
 	"testing"
+
+	"github.com/sandialabs/abox/internal/backend/backendtest"
 )
 
 // isolateInstances points the config package at an empty temp data dir so the
 // collision scan never reads the invoking user's real instances.
 func isolateInstances(t *testing.T) {
 	t.Helper()
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	// Short root, not t.TempDir(): seedInstance runs EnsureDirs, which rejects
+	// socket paths over the macOS sun_path limit.
+	t.Setenv("XDG_DATA_HOME", backendtest.ShortDataHome(t))
 	t.Setenv("HOME", t.TempDir())
 }
 
