@@ -38,6 +38,7 @@ type RotateWriter struct {
 	mu      sync.Mutex
 	file    *os.File
 	written int64 // bytes written since last rotation check
+	closed  bool
 }
 
 // NewRotateWriter creates a new rotating log writer.
@@ -68,6 +69,20 @@ func (w *RotateWriter) Write(p []byte) (n int, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if w.closed {
+		return 0, os.ErrClosed
+	}
+	// A failed reopen during rotation leaves no file; retry so one transient
+	// error does not stop logging until the daemon restarts.
+	if w.file == nil {
+		if isSymlink(w.path) {
+			return 0, errors.New("refusing to reopen: log file is a symlink")
+		}
+		if err := w.openFile(); err != nil {
+			return 0, fmt.Errorf("failed to reopen log file: %w", err)
+		}
+	}
+
 	// Check if rotation is needed
 	if err := w.maybeRotate(); err != nil {
 		return 0, fmt.Errorf("failed to rotate log: %w", err)
@@ -83,6 +98,7 @@ func (w *RotateWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	w.closed = true
 	if w.file != nil {
 		err := w.file.Close()
 		w.file = nil
