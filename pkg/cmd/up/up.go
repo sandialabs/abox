@@ -46,6 +46,8 @@ type Options struct {
 	// confDecision is ConfPolicy parsed once in runUp; downstream reconcile uses
 	// it directly rather than re-parsing the raw string.
 	confDecision reconcile.Decision
+
+	filters *provisionFilters
 }
 
 // NewCmdUp creates a new up command.
@@ -158,10 +160,13 @@ func runUp(ctx context.Context, opts *Options) error {
 		resolveConfDecision(opts, box)
 	}
 
-	if opts.Factory.IO.IsTerminal() {
-		return runUpTUI(ctx, opts, box, boxDir)
-	}
-	return runUpPlain(ctx, opts, box, boxDir)
+	isTerminal := opts.Factory.IO.IsTerminal()
+	return guardProvisioning(opts, box.Name, isTerminal, func() error {
+		if isTerminal {
+			return runUpTUI(ctx, opts, box, boxDir)
+		}
+		return runUpPlain(ctx, opts, box, boxDir)
+	})
 }
 
 // resolveConfDecision turns opts.confDecision into a concrete Keep/Replace for an
@@ -467,15 +472,20 @@ func warnConfigDrift(opts *Options, box *boxfile.Boxfile, inst *config.Instance)
 
 // doProvision runs the provisioning phase: sets passive mode, waits for SSH,
 // runs scripts, then sets active mode.
-func doProvision(ctx context.Context, opts *Options, box *boxfile.Boxfile, boxDir string, scripts []string, provisionIdx int, notify tui.PhaseNotifier) error {
+func doProvision(ctx context.Context, opts *Options, box *boxfile.Boxfile, boxDir string, scripts []string, provisionIdx int, notify tui.PhaseNotifier) (err error) {
 	w := opts.Factory.IO.Out
 
-	// Set DNS and HTTP to passive mode during provisioning
-	setFilterMode(opts.Factory, box.Name, "passive", w)
-
-	// Restore active mode when done, regardless of how we exit
+	if opts.filters == nil {
+		opts.filters = newProvisionFilters(opts.Factory, box.Name)
+	}
+	if err := opts.filters.enterPassive(w); err != nil {
+		notify.PhaseDone(provisionIdx, err)
+		return err
+	}
 	defer func() {
-		setFilterMode(opts.Factory, box.Name, "active", w)
+		if rerr := opts.filters.restore(w); rerr != nil && !errors.Is(err, rerr) {
+			err = errors.Join(err, rerr)
+		}
 	}()
 
 	// Signal that provisioning has started so the TUI shows progress
@@ -535,9 +545,9 @@ func doProvision(ctx context.Context, opts *Options, box *boxfile.Boxfile, boxDi
 		notify.PhaseDone(provisionIdx, err)
 		return fmt.Errorf("failed to provision: %w", err)
 	}
-	notify.PhaseDone(provisionIdx, nil)
-
-	return nil
+	err = opts.filters.restore(w)
+	notify.PhaseDone(provisionIdx, err)
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -556,18 +566,22 @@ func resolveOverlayOrEmpty(box *boxfile.Boxfile, boxDir string) string {
 }
 
 // setFilterMode sets both DNS and HTTP filter modes, logging warnings on failure.
-func setFilterMode(f *factory.Factory, name string, mode string, w io.Writer) {
+func setFilterMode(f *factory.Factory, name string, mode string, w io.Writer) error {
+	var errs []error
 	if err := setDNSMode(f, name, mode); err != nil {
 		logging.Warn("failed to set DNS mode", "error", err, "instance", name)
+		errs = append(errs, fmt.Errorf("DNS: %w", err))
 	} else {
 		fmt.Fprintf(w, "DNS set to %s mode\n", mode)
 	}
 
 	if err := setHTTPMode(f, name, mode); err != nil {
 		logging.Warn("failed to set HTTP mode", "error", err, "instance", name)
+		errs = append(errs, fmt.Errorf("HTTP: %w", err))
 	} else {
 		fmt.Fprintf(w, "HTTP set to %s mode\n", mode)
 	}
+	return errors.Join(errs...)
 }
 
 func setDNSMode(f *factory.Factory, name, mode string) error {
