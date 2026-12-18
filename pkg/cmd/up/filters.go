@@ -6,15 +6,22 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 
+	"github.com/sandialabs/abox/internal/logging"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 	"github.com/sandialabs/abox/pkg/cmdutil"
 )
 
-// setFilterModeFn is a test seam for switching both filters of an instance.
-var setFilterModeFn = setFilterMode
+type filterModeSetter struct {
+	label string
+	set   func(f *factory.Factory, name, mode string) error
+}
+
+// filterModeSetters is a test seam.
+var filterModeSetters = []filterModeSetter{{"DNS", setDNSMode}, {"HTTP", setHTTPMode}}
 
 // resendSignalFn re-delivers a signal to this process; a test seam so tests can
 // observe the re-delivery instead of being terminated by it.
@@ -48,9 +55,20 @@ func (p *provisionFilters) enterPassive(w io.Writer) error {
 	if p.closed {
 		return errors.New("abox up is exiting; not switching filters to passive mode")
 	}
-	// Set before switching so that even a partial switch is undone.
+	// Print before switching: a write to a closed stdout ends the process, and
+	// it must not end with the filters passive.
+	fmt.Fprintln(w, "Setting DNS and HTTP to passive mode for provisioning")
+	// Set before switching so that even an unconfirmed switch is undone.
 	p.passive = true
-	_ = setFilterModeFn(p.f, p.name, "passive", w)
+	var errs []error
+	for _, s := range filterModeSetters {
+		if err := s.set(p.f, p.name, "passive"); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", s.label, err))
+		}
+	}
+	if len(errs) > 0 {
+		logging.Warn("failed to set passive mode", "error", errors.Join(errs...), "instance", p.name)
+	}
 	return nil
 }
 
@@ -72,10 +90,24 @@ func (p *provisionFilters) restore(w io.Writer) error {
 		return p.restoreErr
 	}
 	p.passive = false
-	if err := setFilterModeFn(p.f, p.name, "active", w); err != nil {
-		p.restoreErr = fmt.Errorf("filters for %q may still be in passive mode, allowing all traffic; run 'abox net filter %s active': %w", p.name, p.name, err)
+
+	var failed []string
+	var errs []error
+	for _, s := range filterModeSetters {
+		if err := s.set(p.f, p.name, "active"); err != nil {
+			failed = append(failed, s.label)
+			errs = append(errs, fmt.Errorf("%s: %w", s.label, err))
+		}
 	}
-	return p.restoreErr
+	if len(failed) > 0 {
+		// The caller reports this; printing anything first could hit a closed stdout
+		// and end the process before it does.
+		p.restoreErr = fmt.Errorf("%s filtering for %q may still be in passive mode, allowing all traffic; run 'abox net filter %s active': %w",
+			strings.Join(failed, " and "), p.name, p.name, errors.Join(errs...))
+		return p.restoreErr
+	}
+	fmt.Fprintln(w, "DNS and HTTP set to active mode")
+	return nil
 }
 
 // The signal is re-delivered after restoring so the process ends as it otherwise
@@ -119,6 +151,13 @@ func (p *provisionFilters) restoreOnSignal(out, errOut io.Writer, sigs ...os.Sig
 func guardProvisioning(opts *Options, name string, tuiOwnsSignals bool, run func() error) (err error) {
 	out, errOut := opts.Factory.IO.Out, opts.Factory.IO.ErrOut
 	opts.filters = newProvisionFilters(opts.Factory, name)
+
+	// A write to a closed stdout or stderr would otherwise end the process with
+	// the filters passive; with SIGPIPE caught it fails with EPIPE instead.
+	// Notify rather than Ignore, since an ignored signal is inherited by ssh.
+	brokenPipe := make(chan os.Signal, 1)
+	signal.Notify(brokenPipe, syscall.SIGPIPE)
+	defer signal.Stop(brokenPipe)
 
 	// Bubble Tea turns SIGINT and SIGTERM into a normal return, which the
 	// deferred restore below handles.

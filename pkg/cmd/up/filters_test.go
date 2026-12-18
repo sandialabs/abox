@@ -20,17 +20,19 @@ import (
 type modeRecorder struct {
 	mu         sync.Mutex
 	modes      []string
-	failActive bool
+	failActive map[string]bool
 }
 
-func (r *modeRecorder) set(_ *factory.Factory, _ string, mode string, _ io.Writer) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.modes = append(r.modes, mode)
-	if mode == "active" && r.failActive {
-		return errors.New("dial unix dns.sock: connection refused")
+func (r *modeRecorder) setter(label string) func(*factory.Factory, string, string) error {
+	return func(_ *factory.Factory, _ string, mode string) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if mode == "active" && r.failActive[label] {
+			return errors.New("dial unix " + label + ".sock: connection refused")
+		}
+		r.modes = append(r.modes, label+":"+mode)
+		return nil
 	}
-	return nil
 }
 
 func (r *modeRecorder) recorded() string {
@@ -41,9 +43,9 @@ func (r *modeRecorder) recorded() string {
 
 func stubFilterModes(t *testing.T, r *modeRecorder) {
 	t.Helper()
-	orig := setFilterModeFn
-	setFilterModeFn = r.set
-	t.Cleanup(func() { setFilterModeFn = orig })
+	orig := filterModeSetters
+	filterModeSetters = []filterModeSetter{{"DNS", r.setter("dns")}, {"HTTP", r.setter("http")}}
+	t.Cleanup(func() { filterModeSetters = orig })
 }
 
 func testOptions(t *testing.T) (*Options, *bytes.Buffer) {
@@ -72,19 +74,19 @@ func TestUpRestoresActiveFilteringWhenItEndsDuringProvisioning(t *testing.T) {
 	if !errors.Is(err, interrupted) {
 		t.Fatalf("err = %v, want %v", err, interrupted)
 	}
-	if got := rec.recorded(); got != "passive,active" {
-		t.Fatalf("modes = %s, want passive,active", got)
+	if got := rec.recorded(); got != "dns:passive,http:passive,dns:active,http:active" {
+		t.Fatalf("modes = %s, want both filters passive then active", got)
 	}
 	if err := opts.filters.enterPassive(io.Discard); err == nil {
 		t.Fatal("the still-running provisioning could switch the filters back to passive")
 	}
-	if err := opts.filters.restore(io.Discard); err != nil || rec.recorded() != "passive,active" {
+	if err := opts.filters.restore(io.Discard); err != nil || rec.recorded() != "dns:passive,http:passive,dns:active,http:active" {
 		t.Fatalf("late restore: err=%v modes=%s, want no further switch", err, rec.recorded())
 	}
 }
 
 func TestUpReportsFailedRestoreOnItsOwnStderr(t *testing.T) {
-	stubFilterModes(t, &modeRecorder{failActive: true})
+	stubFilterModes(t, &modeRecorder{failActive: map[string]bool{"dns": true, "http": true}})
 	opts, stderr := testOptions(t)
 
 	err := guardProvisioning(opts, "dev", true, func() error {
@@ -131,13 +133,13 @@ func TestSignalRestoresActiveFilteringBeforeTheProcessEnds(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("signal was not handled")
 	}
-	if got := rec.recorded(); got != "passive,active" {
-		t.Fatalf("modes = %s, want passive,active", got)
+	if got := rec.recorded(); got != "dns:passive,http:passive,dns:active,http:active" {
+		t.Fatalf("modes = %s, want both filters passive then active", got)
 	}
 }
 
 func TestFailedRestoreIsReportedOnceWhetherOrNotRunReturnsIt(t *testing.T) {
-	stubFilterModes(t, &modeRecorder{failActive: true})
+	stubFilterModes(t, &modeRecorder{failActive: map[string]bool{"dns": true, "http": true}})
 
 	opts, stderr := testOptions(t)
 	err := guardProvisioning(opts, "dev", false, func() error {
@@ -157,5 +159,31 @@ func TestFailedRestoreIsReportedOnceWhetherOrNotRunReturnsIt(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(stderr.String(), "abox net filter dev active") {
 		t.Fatalf("dropped failure: err=%v stderr=%q, want it on stderr", err, stderr.String())
+	}
+}
+
+func TestFailedRestoreNamesTheFilterLeftPassive(t *testing.T) {
+	stubFilterModes(t, &modeRecorder{failActive: map[string]bool{"dns": true}})
+	filters := newProvisionFilters(factory.New(), "dev")
+
+	_ = filters.enterPassive(io.Discard)
+	err := filters.restore(io.Discard)
+
+	if err == nil || !strings.HasPrefix(err.Error(), "DNS filtering") {
+		t.Fatalf("err = %v, want it to name DNS only", err)
+	}
+}
+
+func TestFailedRestoreWritesNothingBeforeReturningTheError(t *testing.T) {
+	stubFilterModes(t, &modeRecorder{failActive: map[string]bool{"dns": true}})
+	filters := newProvisionFilters(factory.New(), "dev")
+	_ = filters.enterPassive(io.Discard)
+
+	var out bytes.Buffer
+	if err := filters.restore(&out); err == nil {
+		t.Fatal("restore succeeded")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("stdout = %q; a write to a closed pipe here would end the process before the error is reported", out.String())
 	}
 }

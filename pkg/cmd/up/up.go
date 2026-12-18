@@ -565,25 +565,6 @@ func resolveOverlayOrEmpty(box *boxfile.Boxfile, boxDir string) string {
 	return p
 }
 
-// setFilterMode sets both DNS and HTTP filter modes, logging warnings on failure.
-func setFilterMode(f *factory.Factory, name string, mode string, w io.Writer) error {
-	var errs []error
-	if err := setDNSMode(f, name, mode); err != nil {
-		logging.Warn("failed to set DNS mode", "error", err, "instance", name)
-		errs = append(errs, fmt.Errorf("DNS: %w", err))
-	} else {
-		fmt.Fprintf(w, "DNS set to %s mode\n", mode)
-	}
-
-	if err := setHTTPMode(f, name, mode); err != nil {
-		logging.Warn("failed to set HTTP mode", "error", err, "instance", name)
-		errs = append(errs, fmt.Errorf("HTTP: %w", err))
-	} else {
-		fmt.Fprintf(w, "HTTP set to %s mode\n", mode)
-	}
-	return errors.Join(errs...)
-}
-
 func setDNSMode(f *factory.Factory, name, mode string) error {
 	client, err := f.DNSClient(name)
 	if err != nil {
