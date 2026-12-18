@@ -94,13 +94,20 @@ func runServe(ctx context.Context, _ *Options, name string) error {
 	fmt.Fprintf(os.Stderr, "  RPC socket: %s\n", paths.MonitorRPCSocket)
 	fmt.Fprintf(os.Stderr, "  Event log: %s\n", paths.MonitorLog)
 
-	// Wait for signals
+	serveUntilStopped(server)
+	return nil
+}
+
+// The Shutdown RPC must end the process too: abox stop removes the PID file after it.
+func serveUntilStopped(server *monitor.Server) {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
-	signal.Stop(sigCh) // Clean up signal handler
+	select {
+	case <-sigCh:
+	case <-server.Done():
+	}
+	signal.Stop(sigCh)
 
 	fmt.Fprintf(os.Stderr, "\nShutting down monitor daemon...\n")
 	server.Stop()
-	return nil
 }
