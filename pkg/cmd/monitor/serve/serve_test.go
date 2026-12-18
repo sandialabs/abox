@@ -15,9 +15,7 @@ func TestServeReturnsAfterShutdownRPC(t *testing.T) {
 
 	rpcSocket := filepath.Join(dir, "rpc")
 	server := monitor.NewServer(filepath.Join(dir, "vio"), rpcSocket, filepath.Join(dir, "log"))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := server.Start(ctx); err != nil {
+	if err := server.Start(t.Context()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(server.Stop)
