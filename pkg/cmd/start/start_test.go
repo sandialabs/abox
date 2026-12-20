@@ -38,6 +38,21 @@ func TestNewCmdStart_FlagParsing(t *testing.T) {
 	if len(gotOpts.Names) != 1 || gotOpts.Names[0] != "myvm" {
 		t.Errorf("Names = %v, want [myvm]", gotOpts.Names)
 	}
+	if gotOpts.NoWait {
+		t.Error("NoWait = true without --no-wait")
+	}
+
+	cmd = NewCmdStart(f, func(o *Options) error {
+		gotOpts = o
+		return nil
+	})
+	cmd.SetArgs([]string{"--no-wait", "myvm"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !gotOpts.NoWait {
+		t.Error("NoWait = false with --no-wait")
+	}
 }
 
 func TestNewCmdStart_RequiresName(t *testing.T) {

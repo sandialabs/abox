@@ -32,6 +32,9 @@ type Options struct {
 	Factory *factory.Factory
 	Brief   bool     // Suppress final summary/next-steps output
 	Names   []string // Instance names to start
+	// NoWait returns once the VM is running behind its filters, without
+	// waiting for the guest to answer on SSH.
+	NoWait bool
 }
 
 // NewCmdStart creates a new start command.
@@ -45,7 +48,8 @@ func NewCmdStart(f *factory.Factory, runF func(*Options) error) *cobra.Command {
 		Short: "Start one or more abox instances",
 		Long:  "Start one or more stopped instances. Launches DNS and HTTP filters, sets up networking, and boots the VM.",
 		Example: `  abox start dev                           # Start a single instance
-  abox start dev staging                   # Start multiple instances`,
+  abox start dev staging                   # Start multiple instances
+  abox start --no-wait dev                 # Don't wait for the guest to boot`,
 		Args:              cobra.MinimumNArgs(1),
 		ValidArgsFunction: completion.Repeat(completion.StartableInstances()),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -59,6 +63,8 @@ func NewCmdStart(f *factory.Factory, runF func(*Options) error) *cobra.Command {
 			})
 		},
 	}
+
+	cmd.Flags().BoolVar(&opts.NoWait, "no-wait", false, "Return once the VM is running and filtered, without waiting for it to boot (recorded mounts/forwards are not re-established)")
 
 	return cmd
 }
@@ -121,7 +127,12 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 		return err
 	}
 
-	ip, ready := waitForReady(w, inst, paths)
+	// --no-wait: the VM is running and its filtering is in place, which is
+	// all the caller asked for. Boot (up to 90s of SSH polling) is skipped.
+	ip, ready := inst.IPAddress, false
+	if !opts.NoWait {
+		ip, ready = waitForReady(w, inst, paths)
+	}
 
 	// Re-establish recorded user mounts/forwards left stale by the previous
 	// stop. Only when the guest is reachable: sshfs/ssh against an unreachable
@@ -129,12 +140,15 @@ func runStart(ctx context.Context, opts *Options, name string) error {
 	if ready {
 		reconcileUserResourcesFn(w, errOut, inst, paths, true)
 	} else {
-		warnSkippedReconcile(errOut, paths)
+		warnSkippedReconcile(errOut, paths, opts.NoWait)
 	}
 
 	if !opts.Brief {
 		ipInfo := " at " + ip
-		if !ready {
+		switch {
+		case opts.NoWait:
+			ipInfo += " (not waiting for it to boot)"
+		case !ready:
 			ipInfo += " (not yet reachable)"
 		}
 		fmt.Fprintf(w, "\nInstance %q started%s\n", name, ipInfo)
