@@ -46,3 +46,17 @@ func RequireCurrent(inst *config.Instance) error {
 	}
 	return nil
 }
+
+// RequireOwnStorage refuses an instance whose disk lies in another user's
+// storage: an instance directory copied from that user. Used by commands that
+// would read the disk (export); remove instead discards only the copy.
+func RequireOwnStorage(inst *config.Instance, paths *config.Paths) error {
+	if !config.DiskInOtherUsersStorage(inst, paths) {
+		return nil
+	}
+	return &errhint.ErrHint{
+		Err: fmt.Errorf("instance %q's disk %s is in another user's storage", inst.Name, paths.Disk),
+		Hint: "This instance directory was copied from another user; its disk and VM are theirs. " +
+			"Run abox as that user, or discard the copy with `abox remove " + inst.Name + "`.",
+	}
+}

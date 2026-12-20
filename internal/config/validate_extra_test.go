@@ -81,6 +81,28 @@ func TestIsLegacyStorage(t *testing.T) {
 			want:       false,
 		},
 		{
+			// Another user's per-user root: an instance directory copied from
+			// that user. Foreign, not legacy; "migrate or delete the disk"
+			// advice would point at their files.
+			name:       "another user's per-user storage is not legacy",
+			storageDir: LibvirtImagesDir + "/4242",
+			disk:       LibvirtImagesDir + "/4242/instances/dev/disk.qcow2",
+			want:       false,
+		},
+		{
+			name:       "disk under another user's per-user subtree is not legacy",
+			storageDir: "",
+			disk:       LibvirtImagesDir + "/4242/instances/dev/disk.qcow2",
+			want:       false,
+		},
+		{
+			// The legacy layout's own entries are never all-digit.
+			name:       "legacy base dir is still legacy",
+			storageDir: "",
+			disk:       LibvirtImagesDir + "/base/x.qcow2",
+			want:       true,
+		},
+		{
 			// Disk under the per-user subtree (empty storage_dir) is also not legacy.
 			name:       "disk under per-user subtree is not legacy",
 			storageDir: "",
@@ -119,5 +141,35 @@ func TestUserStorageDir(t *testing.T) {
 	want := filepath.Join(tmp, "abox", "disks")
 	if got != want {
 		t.Errorf("UserStorageDir() = %q, want %q", got, want)
+	}
+}
+
+func TestDiskInOtherUsersStorage(t *testing.T) {
+	skipOnWindows(t)
+	own := LibvirtStorageDir()
+	other := LibvirtImagesDir + "/4242"
+	if other == own {
+		other = LibvirtImagesDir + "/4243"
+	}
+	tests := []struct {
+		name       string
+		storageDir string
+		disk       string
+		want       bool
+	}{
+		{"own per-user storage", own, filepath.Join(own, "instances/dev/disk.qcow2"), false},
+		{"own disk, empty storage_dir", "", filepath.Join(own, "instances/dev/disk.qcow2"), false},
+		{"another user's storage_dir", other, other + "/instances/dev/disk.qcow2", true},
+		{"another user's disk, empty storage_dir", "", other + "/instances/dev/disk.qcow2", true},
+		{"legacy monolithic layout", "", LibvirtImagesDir + "/instances/dev/disk.qcow2", false},
+		{"custom storage_dir elsewhere", "/scratch/abox", "/scratch/abox/instances/dev/disk.qcow2", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := DiskInOtherUsersStorage(&Instance{StorageDir: tt.storageDir}, &Paths{Disk: tt.disk})
+			if got != tt.want {
+				t.Errorf("DiskInOtherUsersStorage() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
