@@ -103,3 +103,82 @@ func printFailures(path string, s failureSummary, err error) {
 		fmt.Fprintf(os.Stderr, "  ... %d more failure line(s) omitted\n", s.Omitted)
 	}
 }
+
+// hostNotReadyMarker starts the skip message of a test that could not run
+// because the host lacks something every VM test needs: a usable backend, a
+// reachable libvirtd, the abox binary. The e2e helpers print it (hostNotReady
+// in e2e/helpers_test.go); the two strings must stay the same.
+const hostNotReadyMarker = "e2e host not ready: "
+
+// cellOutcome is what a `go test -v` log that ended in success amounts to.
+type cellOutcome int
+
+const (
+	// cellRan: tests ran and passed.
+	cellRan cellOutcome = iota
+	// cellSkipped: the run exercised nothing worth calling a pass.
+	cellSkipped
+	// cellEmpty: no test ran at all, for instance a --run pattern that matches
+	// nothing. go test exits 0 for that.
+	cellEmpty
+)
+
+// classifyCell decides whether a `go test -v` log that ended in success is a
+// pass, and if not, why. A cell is skipped when:
+//
+//   - a test skipped because the base image is missing for this backend (the
+//     matrix finds bases in any backend's directory, the tests only in their
+//     own), or because the host is not ready (see hostNotReadyMarker). Tests
+//     that need no VM still pass in such a cell, so passes do not outweigh it;
+//   - or no test passed and at least one was skipped, in which case the reason
+//     is the log line above the first SKIP marker.
+//
+// Only top-level results count. Subtests, and the results of the in-guest run
+// that TestNestedHost echoes, are indented.
+func classifyCell(path, base string) (outcome cellOutcome, reason string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return cellRan, ""
+	}
+	defer f.Close()
+
+	missingBase := "Base image " + base + " not found"
+	var prev string
+	passed, skipped := false, false
+	r := bufio.NewReader(f)
+	for {
+		line, err := r.ReadString('\n')
+		t := strings.TrimSpace(line)
+		switch {
+		case strings.Contains(t, missingBase):
+			return cellSkipped, t[strings.Index(t, missingBase):]
+		case strings.Contains(t, hostNotReadyMarker):
+			return cellSkipped, t[strings.Index(t, hostNotReadyMarker)+len(hostNotReadyMarker):]
+		case strings.HasPrefix(line, "--- PASS:"):
+			passed = true
+		case strings.HasPrefix(line, "--- SKIP:") && !skipped:
+			skipped = true
+			reason = prev
+			// Drop the "file_test.go:123: " that t.Skip puts in front.
+			if _, msg, ok := strings.Cut(reason, ".go:"); ok {
+				if _, msg, ok = strings.Cut(msg, ": "); ok {
+					reason = msg
+				}
+			}
+			if reason == "" {
+				reason = strings.TrimPrefix(t, "--- SKIP: ")
+			}
+		case t != "":
+			prev = t
+		}
+		if err != nil {
+			switch {
+			case passed:
+				return cellRan, ""
+			case skipped:
+				return cellSkipped, reason
+			}
+			return cellEmpty, "no test ran"
+		}
+	}
+}
