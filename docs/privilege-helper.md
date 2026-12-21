@@ -2,8 +2,9 @@
 
 abox requires root privileges for two host-side jobs:
 
-1. **Egress enforcement** — installing the iptables DNS REDIRECT + INPUT accepts
-   for the per-instance dnsfilter/httpfilter ports.
+1. **Egress enforcement** — installing the iptables DNS REDIRECT, the INPUT accepts
+   for the per-instance dnsfilter/httpfilter ports, and the default-deny for
+   everything else arriving from the instance's bridge.
 2. **Disk storage root** — the ONE privileged step disk handling needs:
    provisioning the caller's per-user storage root
    (`/var/lib/libvirt/images/abox/<uid>`), owned by the caller and setgid to the
@@ -24,9 +25,9 @@ The helper exposes a minimal `Egress` gRPC service — 6 RPCs total:
 | RPC | Purpose |
 |-----|---------|
 | `EnsureStorageRoot` | provision the caller's per-user disk storage root AND its `instances`/`base` subdirectories (each owned by the caller, setgid to the QEMU group), idempotent; an existing subdirectory must already be owned by the caller, or the helper refuses it. The helper derives the caller from the socket peer uid and creates only `<parent>/<uid>` (and the two subdirs under it) — never an arbitrary path — or, for a [custom storage location](#custom-storage-location), group-shares a directory the caller already owns. The `regroup` request field (formerly used by `abox migrate`, removed in v0.11) is refused. |
-| `Apply`    | install the DNS REDIRECT (nat table) + INPUT accepts for a bridge (idempotent) |
+| `Apply`    | install the DNS REDIRECT (nat table), the INPUT accepts and INPUT/FORWARD default-deny (filter table), and a second copy of the default-deny in the mangle table, for a bridge (idempotent). The mangle copy is evaluated before the filter table, so it holds whatever other programs put in filter `INPUT`/`FORWARD` |
 | `Remove`   | flush abox's egress rules for a bridge — scoped to abox's own ports so unrelated rules survive (idempotent) |
-| `Verify`   | report whether the host-side DNS redirect + accepts are in force |
+| `Verify`   | report whether every rule `Apply` installs is present |
 | `Ping`     | health check (no auth required) |
 | `Shutdown` | graceful helper shutdown |
 

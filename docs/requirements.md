@@ -164,6 +164,15 @@ sudo usermod -aG libvirt $USER
 sudo systemctl enable --now libvirtd
 ```
 
+> **RHEL 10 family:** abox installs its host firewall rules with `iptables`,
+> which there needs kernel modules that a minimal or cloud install may not
+> have. If `abox start` fails with `missing kernel module?`, install
+> `kernel-modules-extra` for the running kernel
+> (`sudo dnf install kernel-modules-extra-$(uname -r)`). If that version is no
+> longer in the repositories, update both and reboot
+> (`sudo dnf install kernel kernel-modules-extra`). The AlmaLinux 10 cloud
+> image needs this.
+
 If `firewalld` is active, see [Firewall Configuration](#firewall-configuration)
 below — abox's iptables rules can conflict with it.
 
@@ -312,7 +321,8 @@ Debian 11 (Bullseye) and Debian 12 (Bookworm) cloud images have broken network i
 
 Abox creates isolated (host-only) bridge networks for each instance. This requires:
 - iptables for the DNS redirect (`nat` table) and the host firewall
-  (FORWARD/INPUT default-deny); the networks themselves use no NAT/uplink
+  (FORWARD/INPUT default-deny, in the `filter` and `mangle` tables, for IPv4
+  and IPv6); the networks themselves use no NAT/uplink
 - Bridge networking support in the kernel (usually built-in)
 
 ### Firewall Configuration

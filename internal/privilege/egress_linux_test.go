@@ -80,17 +80,33 @@ func installFakeIptables(t *testing.T) *fakeIptables {
 	return f
 }
 
-// listChain models `iptables -S <chain>`: built-ins always list; a dedicated
-// chain lists only if it exists.
+// listChain models `iptables -S <chain>`: a dedicated chain lists (empty) only
+// if it exists, and a built-in chain always lists empty.
 func listChain(chains map[string]bool, args []string) ([]byte, error) {
-	chain := args[len(args)-1]
-	if chain == "INPUT" || chain == "PREROUTING" || chain == "FORWARD" {
+	switch chain := args[len(args)-1]; {
+	case chain == "PREROUTING", chain == "INPUT", chain == "FORWARD":
 		return nil, nil
-	}
-	if !chains[chain] {
+	case !chains[chain]:
 		return nil, errors.New("no such chain")
 	}
 	return nil, nil
+}
+
+// markMangle marks one family's mangle-table deny (both chains, jump and every
+// rule) present in the given state maps.
+func markMangle(present, chains map[string]bool, r *ruleParams, v6 bool) {
+	for _, c := range []chainSpec{mangleInputChain, mangleForwardChain} {
+		chains[c.name(r.bridge)] = true
+		present[strings.Join(mangleJumpArgs("-C", c, r.bridge), " ")] = true
+		for _, rule := range mangleRules(c, r, v6) {
+			present[strings.Join(mangleArgs(append([]string{"-C", c.name(r.bridge)}, rule...)...), " ")] = true
+		}
+	}
+}
+
+// testRules is the rule set testEgressReq resolves to, for a given bridge.
+func testRules(bridge string) *ruleParams {
+	return &ruleParams{bridge: bridge, guestDNS: testGuestDNS, dnsPort: testDNSPort, httpPort: testHTTPPort, gateway: testGateway}
 }
 
 // markV6Present marks the IPv6 default-deny rule set (both families) present, so
@@ -102,6 +118,7 @@ func (f *fakeIptables) markV6Present(bridge string) {
 		f.v6Present[strings.Join(establishedArgs("-C", c.name(bridge)), " ")] = true
 		f.v6Present[strings.Join(dropArgs("-C", c.name(bridge)), " ")] = true
 	}
+	markMangle(f.v6Present, f.v6Chains, testRules(bridge), true)
 }
 
 // applyMutation updates the modeled state to mirror real iptables: -N creates a
@@ -211,11 +228,12 @@ func (f *fakeIptables) inputNATRuleSet(bridge string) {
 func (f *fakeIptables) completeRuleSet(bridge string) {
 	f.inputNATRuleSet(bridge)
 	f.markFwdPresent(bridge)
+	markMangle(f.present, f.chains, testRules(bridge), false)
 	f.markV6Present(bridge)
 }
 
 // markFwdPresent marks the FORWARD default-deny rule set (jump + chain ESTABLISHED
-// accept + DROP) present for a bridge, mirroring fwdApplied's check set.
+// accept + DROP) present for a bridge, mirroring chainsApplied's check set for it.
 func (f *fakeIptables) markFwdPresent(bridge string) {
 	f.chains[forwardChain.name(bridge)] = true
 	f.markPresent(forwardChain.jumpArgs("-C", bridge)...)
@@ -374,14 +392,138 @@ func TestApplyRebuildEndsWithSingleJump(t *testing.T) {
 // NOT insert when the jump already exists.
 func TestEnsureJumpSkipsWhenPresent(t *testing.T) {
 	f := installFakeIptables(t)
-	s := &EgressServer{}
 	f.markPresent(inputChain.jumpArgs("-C", testBridge)...)
 
-	if err := s.ensureJump(inputChain, testBridge); err != nil {
+	if err := familyV4().EnsureJump(inputChain.on(testBridge)); err != nil {
 		t.Fatalf("ensureJump: %v", err)
 	}
 	if f.countRan(inputChain.insertJumpArgs(testBridge)...) != 0 {
 		t.Errorf("ensureJump inserted a jump despite one already existing: %v", f.runCalls)
+	}
+}
+
+// TestApplyInstallsMangleDeny pins the mangle-table copy of the deny: the exact
+// rules, in order, for both chains and both address families, with the jump
+// inserted only after its chain is complete.
+func TestApplyInstallsMangleDeny(t *testing.T) {
+	f := installFakeIptables(t)
+	s := &EgressServer{}
+	if _, err := s.Apply(context.Background(), testEgressReq()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	in, fwd := mangleInputChain.name(testBridge), mangleForwardChain.name(testBridge)
+	mangleOnly := func(calls [][]string) []string {
+		var got []string
+		for _, c := range calls {
+			if line := strings.Join(c, " "); strings.HasPrefix(line, "-w -t mangle ") && !strings.Contains(line, " -D ") {
+				got = append(got, strings.TrimPrefix(line, "-w -t mangle "))
+			}
+		}
+		return got
+	}
+	est := "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+	wantV4 := []string{
+		"-N " + in, "-F " + in,
+		"-A " + in + " " + est,
+		"-A " + in + " -p udp --dport " + testDNSPort + " -j RETURN",
+		"-A " + in + " -p tcp --dport " + testDNSPort + " -j RETURN",
+		"-A " + in + " -d " + testGateway + " -p tcp --dport " + testHTTPPort + " -j RETURN",
+		"-A " + in + " -d " + testGateway + " -p icmp -j RETURN",
+		"-A " + in + " -j DROP",
+		"-I INPUT 1 -i " + testBridge + " -j " + in,
+		"-N " + fwd, "-F " + fwd,
+		"-A " + fwd + " " + est,
+		"-A " + fwd + " -j DROP",
+		"-I FORWARD 1 -i " + testBridge + " -j " + fwd,
+	}
+	wantV6 := []string{
+		"-N " + in, "-F " + in, "-A " + in + " " + est, "-A " + in + " -j DROP",
+		"-I INPUT 1 -i " + testBridge + " -j " + in,
+		"-N " + fwd, "-F " + fwd, "-A " + fwd + " " + est, "-A " + fwd + " -j DROP",
+		"-I FORWARD 1 -i " + testBridge + " -j " + fwd,
+	}
+	if got := mangleOnly(f.runCalls); !slices.Equal(got, wantV4) {
+		t.Errorf("iptables mangle commands:\n got %q\nwant %q", got, wantV4)
+	}
+	if got := mangleOnly(f.v6RunCalls); !slices.Equal(got, wantV6) {
+		t.Errorf("ip6tables mangle commands:\n got %q\nwant %q", got, wantV6)
+	}
+	if v, err := s.Verify(context.Background(), testEgressReq()); err != nil || !v.GetOk() {
+		t.Errorf("Verify after Apply = %v, %v; want ok", v.GetOk(), err)
+	}
+}
+
+// TestVerifyRequiresMangleDeny: with everything else in place, losing any one
+// part of the mangle deny, in either family, is drift, and Apply repairs it.
+func TestVerifyRequiresMangleDeny(t *testing.T) {
+	r := testRules(testBridge)
+	drop := func(c chainSpec) string {
+		return strings.Join(mangleArgs("-C", c.name(testBridge), "-j", targetDROP), " ")
+	}
+	for _, tc := range []struct {
+		name string
+		v6   bool
+		key  string
+	}{
+		{"input jump", false, strings.Join(mangleJumpArgs("-C", mangleInputChain, testBridge), " ")},
+		{"input drop", false, drop(mangleInputChain)},
+		{"forward jump", false, strings.Join(mangleJumpArgs("-C", mangleForwardChain, testBridge), " ")},
+		{"forward drop", false, drop(mangleForwardChain)},
+		{"input jump v6", true, strings.Join(mangleJumpArgs("-C", mangleInputChain, testBridge), " ")},
+		{"forward drop v6", true, drop(mangleForwardChain)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := installFakeIptables(t)
+			s := &EgressServer{}
+			f.completeRuleSet(testBridge)
+			if !s.alreadyApplied(r) {
+				t.Fatal("baseline must be applied")
+			}
+			present := f.present
+			if tc.v6 {
+				present = f.v6Present
+			}
+			if !present[tc.key] {
+				t.Fatalf("test bug: %q is not part of the complete rule set", tc.key)
+			}
+			delete(present, tc.key)
+			if v, err := s.Verify(context.Background(), testEgressReq()); err != nil || v.GetOk() {
+				t.Fatalf("Verify without %q = %v, %v; want not ok", tc.key, v.GetOk(), err)
+			}
+			if _, err := s.Apply(context.Background(), testEgressReq()); err != nil {
+				t.Fatalf("Apply: %v", err)
+			}
+			if v, err := s.Verify(context.Background(), testEgressReq()); err != nil || !v.GetOk() {
+				t.Errorf("Verify after the repairing Apply = %v, %v; want ok", v.GetOk(), err)
+			}
+		})
+	}
+}
+
+// TestRemoveFlushesMangleDeny: Remove deletes the mangle jumps and chains of
+// both families.
+func TestRemoveFlushesMangleDeny(t *testing.T) {
+	f := installFakeIptables(t)
+	s := &EgressServer{}
+	if _, err := s.Apply(context.Background(), testEgressReq()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if _, err := s.Remove(context.Background(), testEgressReq()); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	// The fake does not empty a chain on -F/-X, so only jumps and chains are
+	// checked here; a chain cannot be deleted for real while it holds rules.
+	for name, state := range map[string]struct{ present, chains map[string]bool }{
+		"iptables": {f.present, f.chains}, "ip6tables": {f.v6Present, f.v6Chains},
+	} {
+		for _, c := range []chainSpec{mangleInputChain, mangleForwardChain} {
+			if state.present[strings.Join(mangleJumpArgs("-C", c, testBridge), " ")] {
+				t.Errorf("%s: mangle %s jump left after Remove", name, c.parent)
+			}
+		}
+		for chain := range state.chains {
+			t.Errorf("%s: chain left after Remove: %s", name, chain)
+		}
 	}
 }
 
@@ -402,6 +544,7 @@ func TestAlreadyAppliedRequiresChainAndJump(t *testing.T) {
 	f.markPresent(chainICMPAcceptArgs("-C", testBridge, testGateway)...)
 	f.markPresent(dropArgs("-C", inputChain.name(testBridge))...)
 	f.markFwdPresent(testBridge)
+	markMangle(f.present, f.chains, r, false)
 	f.markV6Present(testBridge)
 	if s.alreadyApplied(r) {
 		t.Fatal("alreadyApplied must be false without the INPUT jump")
@@ -656,6 +799,7 @@ func TestAlreadyAppliedRequiresForward(t *testing.T) {
 
 			// Full INPUT+NAT set (and IPv6) but NO FORWARD rules -> not applied.
 			f.inputNATRuleSet(bridge)
+			markMangle(f.present, f.chains, r, false)
 			f.markV6Present(bridge)
 			if s.alreadyApplied(r) {
 				t.Fatalf("%s alreadyApplied must be false without the FORWARD default-deny", bridge)
@@ -1024,4 +1168,75 @@ func TestServerOwnership_LegacyBridgePolicy(t *testing.T) {
 	if len(f.runCalls) != 0 {
 		t.Errorf("refused requests must not run iptables; issued: %v", f.runCalls)
 	}
+}
+
+// Expected-command builders. They spell out the argument vectors abox is
+// expected to issue, independently of internal/iptables and chainRules, so the
+// tests above compare what the helper runs against a second statement of it
+// rather than against itself.
+
+func tableArgs(table string, args ...string) []string {
+	prefix := []string{"-w"}
+	if table != "" {
+		prefix = append(prefix, "-t", table)
+	}
+	return append(prefix, args...)
+}
+
+func (c chainSpec) jumpArgs(verb, bridge string) []string {
+	return tableArgs(c.table, verb, c.parent, "-i", bridge, "-j", c.name(bridge))
+}
+
+func (c chainSpec) insertJumpArgs(bridge string) []string {
+	return tableArgs(c.table, "-I", c.parent, "1", "-i", bridge, "-j", c.name(bridge))
+}
+
+func chainAcceptArgs(verb, bridge, proto, port, dest string) []string {
+	args := []string{"-w", verb, inputChain.name(bridge)}
+	if dest != "" {
+		args = append(args, "-d", dest)
+	}
+	return append(args, "-p", proto, "--dport", port, "-j", "ACCEPT")
+}
+
+func chainICMPAcceptArgs(verb, bridge, dest string) []string { //nolint:unparam // mirrors chainAcceptArgs
+	args := []string{"-w", verb, inputChain.name(bridge)}
+	if dest != "" {
+		args = append(args, "-d", dest)
+	}
+	return append(args, "-p", "icmp", "-j", "ACCEPT")
+}
+
+func establishedArgs(verb, chain string) []string {
+	return []string{"-w", verb, chain, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"}
+}
+
+func dropArgs(verb, chain string) []string {
+	return []string{"-w", verb, chain, "-j", "DROP"}
+}
+
+func mangleArgs(args ...string) []string {
+	return tableArgs("mangle", args...)
+}
+
+func mangleJumpArgs(verb string, c chainSpec, bridge string) []string { //nolint:unparam // takes any verb, like jumpArgs
+	if verb == "-I" {
+		return c.insertJumpArgs(bridge)
+	}
+	return c.jumpArgs(verb, bridge)
+}
+
+// mangleRules is the expected content of a mangle chain: established traffic
+// returned, the host services returned in the IPv4 INPUT chain, then DROP.
+func mangleRules(c chainSpec, r *ruleParams, v6 bool) [][]string {
+	rules := [][]string{{"-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"}}
+	if c == mangleInputChain && !v6 {
+		rules = append(rules,
+			[]string{"-p", "udp", "--dport", r.dnsPort, "-j", "RETURN"},
+			[]string{"-p", "tcp", "--dport", r.dnsPort, "-j", "RETURN"},
+			[]string{"-d", r.gateway, "-p", "tcp", "--dport", r.httpPort, "-j", "RETURN"},
+			[]string{"-d", r.gateway, "-p", "icmp", "-j", "RETURN"},
+		)
+	}
+	return append(rules, []string{"-j", "DROP"})
 }

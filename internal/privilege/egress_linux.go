@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sandialabs/abox/internal/iptables"
 	"github.com/sandialabs/abox/internal/logging"
 	"github.com/sandialabs/abox/internal/pfvalidate"
 	"github.com/sandialabs/abox/internal/rpc"
@@ -276,179 +277,225 @@ func resolveRules(req *rpc.EgressReq, lenient bool) (*ruleParams, error) {
 func natRedirectArgs(verb, bridge, proto, guestPort, toPort string) []string {
 	return []string{
 		"-w", "-t", "nat", verb, "PREROUTING",
-		"-i", bridge, "-p", proto, "--dport", guestPort,
+		"-i", bridge, "-p", proto, flagDport, guestPort,
 		"-j", "REDIRECT", "--to-port", toPort,
 	}
 }
 
-// chainPrefix is the fixed prefix of abox's per-bridge dedicated INPUT chains.
-const chainPrefix = "ABOX-"
+// Dedicated per-bridge chains.
+//
+// Everything abox installs for a bridge, apart from the NAT REDIRECT, lives in
+// chains of its own, each reached by one `-i <bridge>` jump from a built-in
+// chain. A bare DROP appended to the bottom of INPUT is unreachable on any host
+// with an earlier broad accept (ufw/firewalld/docker commonly add
+// `-A INPUT ... -j ACCEPT`), and the rule still "exists", so a naive Verify
+// passes. A dedicated chain is reached from the top of its parent, and teardown
+// removes the whole chain rather than pattern-matching individual rules that
+// could collide with an operator's own.
+//
+// There are four chains per bridge and address family:
+//
+//   - filter INPUT (ABOX-): accepts what the guest may send to the host (the
+//     filter ports and gateway ICMP, IPv4 only) and drops the rest.
+//   - filter FORWARD (ABOXF-): drops everything the guest sends beyond the host.
+//   - mangle INPUT (ABOXM-) and mangle FORWARD (ABOXMF-): the same two denies
+//     again, position-independent.
+//
+// Why the mangle copies: the filter jumps are inserted at the top of INPUT and
+// FORWARD, but nothing keeps them there. libvirtd re-inserts its own jumps
+// above them when it restarts or instantiates an nwfilter, and firewall front
+// ends reload their rules. A rule that ends up ahead of the jump and accepts
+// the bridge's traffic would bypass the filter-table DROP. Every packet
+// traverses mangle INPUT / FORWARD before the filter chain of the same hook,
+// and a DROP there is final, so no rule in filter INPUT or FORWARD, wherever it
+// sits, can let guest traffic past it. The mangle chains RETURN what the guest
+// is allowed to send and DROP the rest; RETURN hands the packet on to the
+// filter table, where the filter chains still ACCEPT it (needed on hosts whose
+// INPUT policy is drop, such as with UFW).
+//
+// What this does not cover: a rule another program puts ahead of the jump
+// inside mangle INPUT or FORWARD itself. libvirt, Docker and UFW in its default
+// configuration do not write there. A firewall that flushes the mangle table
+// removes the jump, which Verify reports.
+//
+// The lifecycle of a chain (create, fill, jump, check, remove) is
+// internal/iptables; this file says which chains exist and what is in them.
 
-// fwdChainPrefix is the fixed prefix of abox's per-bridge dedicated FORWARD
-// chains. It is DISTINCT from chainPrefix so the FORWARD chain never collides
-// with (or is confused for) the INPUT chain: the INPUT chain ACCEPTs the filter
-// ports, which would be WRONG to apply to forwarded (guest->beyond-host) traffic.
-// "ABOXF-" (6) + 16 hex chars (8 bytes) = 22 chars, within the 29-char limit.
-const fwdChainPrefix = "ABOXF-"
-
-// iptables built-in chain/target names abox references when building rule args.
+// iptables built-in chain, table and target names.
 const (
 	chainINPUT   = "INPUT"
 	chainFORWARD = "FORWARD"
+	tableMangle  = "mangle"
 	targetACCEPT = "ACCEPT"
+	targetRETURN = "RETURN"
 	targetDROP   = "DROP"
+	flagDport    = "--dport"
 )
 
-// chainSpec describes one of abox's two dedicated per-bridge chain families: the
-// INPUT-side guest->host default-deny and the FORWARD-side guest->beyond-host
-// default-deny. The two families differ ONLY by (1) the chain-name prefix and
-// (2) the built-in parent chain the jump attaches to; everything else — the
-// sha256-of-bridge name derivation, the jump/insert arg vectors, and the
-// ensure/remove/flush lifecycle (see the ensureChain/ensureJump/removeAllJumps/
-// flushChainRules methods) — is identical, so they share one implementation
-// parameterized by a chainSpec.
+// Chain-name prefixes. They are distinct so the four chains of one bridge never
+// collide and a listing shows which is which. The longest, 7 chars, plus the 16
+// hex chars of the name is within iptables' 29-char chain-name limit.
+const (
+	chainPrefix          = "ABOX-"
+	fwdChainPrefix       = "ABOXF-"
+	mangleChainPrefix    = "ABOXM-"
+	mangleFwdChainPrefix = "ABOXMF-"
+)
+
+// chainSpec describes one of abox's per-bridge chains: the table it is in
+// (empty for filter), its name prefix, and the built-in chain its jump is in.
 type chainSpec struct {
-	prefix string // dedicated-chain name prefix (chainPrefix / fwdChainPrefix)
-	parent string // built-in parent chain the jump attaches to (INPUT / FORWARD)
+	table  string
+	prefix string
+	parent string
 }
 
 var (
-	// inputChain is the INPUT-side family: the guest->host default-deny reached
-	// from a top-of-INPUT jump.
-	inputChain = chainSpec{prefix: chainPrefix, parent: chainINPUT}
-	// forwardChain is the FORWARD-side family: the guest->beyond-host default-deny
-	// reached from a top-of-FORWARD jump.
-	forwardChain = chainSpec{prefix: fwdChainPrefix, parent: chainFORWARD}
+	inputChain         = chainSpec{prefix: chainPrefix, parent: chainINPUT}
+	forwardChain       = chainSpec{prefix: fwdChainPrefix, parent: chainFORWARD}
+	mangleInputChain   = chainSpec{table: tableMangle, prefix: mangleChainPrefix, parent: chainINPUT}
+	mangleForwardChain = chainSpec{table: tableMangle, prefix: mangleFwdChainPrefix, parent: chainFORWARD}
+
+	// bridgeChains is every chain of a bridge, in the order they are built and
+	// removed: the filter chains first, so that by the time a mangle chain
+	// starts dropping, the filter chain that accepts what it returns exists.
+	bridgeChains = []chainSpec{inputChain, forwardChain, mangleInputChain, mangleForwardChain}
 )
 
-// name returns the deterministic name of the dedicated per-bridge chain for this
-// family. It is derived from a sha256 of the bridge name — the hash input is the
-// bare bridge, IDENTICAL for both families, so chain names never change — and kept
-// ≤29 chars (the iptables chain-name limit): prefix + 16 hex chars (8 bytes). A
-// hash (rather than the raw bridge name) keeps the name within the limit
-// regardless of bridge length and avoids any character-set concerns. The DISTINCT
-// prefixes (see chainPrefix / fwdChainPrefix) guarantee the INPUT and FORWARD
-// chains for one bridge never collide.
-//
-// Rationale for a dedicated chain: a bare `-A INPUT ... -j DROP` at
-// the bottom of INPUT is unreachable on any host that has an earlier broad accept
-// (ufw/firewalld/docker commonly append `-A INPUT ... -j ACCEPT`), silently
-// killing the guest->host deny while the rule still "exists" (so a naive Verify
-// passes). Putting the whole set in a dedicated chain and jumping to it from the
-// parent chain at position 1 guarantees reachability, and lets teardown
-// remove the entire chain instead of pattern-matching individual rules that could
-// collide with an operator's own rules.
+// name returns the chain's name for a bridge: the prefix plus 16 hex chars of
+// the sha256 of the bridge name. A hash rather than the bridge name itself
+// keeps the result within the chain-name limit whatever the bridge is called,
+// and avoids any character-set concerns. The same hash is used for all four
+// chains of a bridge; the prefixes tell them apart.
 func (c chainSpec) name(bridge string) string {
 	sum := sha256.Sum256([]byte(bridge))
 	return c.prefix + hex.EncodeToString(sum[:8])
 }
 
-// jumpArgs builds the iptables args for the parent->chain jump for a bridge.
-// Traffic arriving on the bridge (`-i <bridge>`) is diverted into the dedicated
-// chain; verb is "-C" for check or "-D" for delete. insertJumpArgs is the add
-// form (needs the explicit "1" position for -I).
-func (c chainSpec) jumpArgs(verb, bridge string) []string {
-	return []string{"-w", verb, c.parent, "-i", bridge, "-j", c.name(bridge)}
+// on returns the chain for a bridge, in the form internal/iptables works on.
+func (c chainSpec) on(bridge string) iptables.Chain {
+	return iptables.Chain{Table: c.table, Name: c.name(bridge), Parent: c.parent, Iface: bridge}
 }
 
-// insertJumpArgs builds the add form of the parent->chain jump: inserted at
-// position 1 (top of the parent chain) so the dedicated chain is consulted before
-// any pre-existing parent rule — guaranteeing the default-deny is reachable ahead
-// of an operator/host/libvirt INPUT accept or a host MASQUERADE/ACCEPT in FORWARD.
-func (c chainSpec) insertJumpArgs(bridge string) []string {
-	return []string{"-w", "-I", c.parent, "1", "-i", bridge, "-j", c.name(bridge)}
-}
-
-// chainAcceptArgs builds a `-A <chain>` ACCEPT rule for a proto/port, appended to
-// the dedicated INPUT chain (order within the chain is by append order).
+// chainRules returns, in order, the rules of one of a bridge's chains, each
+// without the leading verb and chain name.
 //
-// dest optionally pins the rule to a destination IP (`-d <dest>`). It MUST be
-// left empty for the DNS accepts: the NAT PREROUTING REDIRECT rewrites the
-// guest's DNS packet destination to loopback before it reaches INPUT, so a
-// `-d <gateway>` match would never fire and guest DNS would break. It is set to
-// the gateway for the HTTP proxy accept, where the guest addresses the gateway
-// directly and the destination is unmodified at INPUT.
-func chainAcceptArgs(verb, bridge, proto, port, dest string) []string {
-	args := []string{"-w", verb, inputChain.name(bridge)}
-	if dest != "" {
-		args = append(args, "-d", dest)
+// Every chain starts by passing conntrack ESTABLISHED,RELATED traffic, so that
+// replies to connections the host opened into the guest (notably SSH) survive,
+// and ends in DROP. "Passing" is ACCEPT in the filter table and RETURN in
+// mangle, which hands the packet on to the filter table.
+//
+// Only the IPv4 INPUT chains pass anything else: the dnsfilter port (udp and
+// tcp), the httpfilter port and ICMP. The DNS rules carry no -d, because the
+// NAT REDIRECT has already rewritten the destination by the time INPUT sees the
+// packet. HTTP and ICMP are addressed to the gateway directly and are pinned to
+// it, so the port cannot be reached on any other host address. Guests are
+// statically addressed via cloud-init, so there is no DHCP rule, and abox has
+// no IPv6 use case, so the IPv6 chains are a pure deny.
+func chainRules(c chainSpec, r *ruleParams, v6 bool) [][]string {
+	pass := targetACCEPT
+	if c.table == tableMangle {
+		pass = targetRETURN
 	}
-	return append(args, "-p", proto, "--dport", port, "-j", targetACCEPT)
+	rules := [][]string{{"-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", pass}}
+	if c.parent == chainINPUT && !v6 {
+		toGateway := func(rule ...string) []string {
+			// The gateway is required on Apply; a lenient (teardown) resolve may
+			// leave it empty, and no rules are built from that.
+			if r.gateway == "" {
+				return rule
+			}
+			return append([]string{"-d", r.gateway}, rule...)
+		}
+		rules = append(rules,
+			[]string{"-p", protoUDP, flagDport, r.dnsPort, "-j", pass},
+			[]string{"-p", protoTCP, flagDport, r.dnsPort, "-j", pass},
+			toGateway("-p", protoTCP, flagDport, r.httpPort, "-j", pass),
+			toGateway("-p", "icmp", "-j", pass),
+		)
+	}
+	return append(rules, []string{"-j", targetDROP})
 }
 
-// chainICMPAcceptArgs builds the ICMP ACCEPT rule inside the dedicated INPUT
-// chain. dest optionally pins it to the gateway (`-d <dest>`); the guest pings
-// the gateway directly, so this destination is not rewritten by NAT.
-func chainICMPAcceptArgs(verb, bridge, dest string) []string {
-	args := []string{"-w", verb, inputChain.name(bridge)}
-	if dest != "" {
-		args = append(args, "-d", dest)
-	}
-	return append(args, "-p", "icmp", "-j", targetACCEPT)
+// The command seams are package variables that tests replace, so a family is
+// assembled at call time rather than once.
+func familyV4() iptables.Family {
+	return iptables.Family{Name: "iptables", Run: iptablesRun, Check: iptablesCheck, List: iptablesList}
 }
 
-// establishedArgs builds the conntrack ESTABLISHED,RELATED ACCEPT inside a
-// dedicated chain (INPUT or FORWARD; callers pass the resolved chain name). It is
-// the FIRST rule appended so return traffic survives the chain's final DROP: for
-// the INPUT chain that is host-initiated connections into the guest (notably
-// host->guest SSH replies); for the FORWARD chain it is an established/inbound
-// port-forward (abox `forward` DNATs to the guest).
-func establishedArgs(verb, chain string) []string {
-	return []string{
-		"-w", verb, chain,
-		"-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", targetACCEPT,
-	}
+func familyV6() iptables.Family {
+	return iptables.Family{Name: "ip6tables", Run: ip6tablesRun, Check: ip6tablesCheck, List: ip6tablesList}
 }
 
-// dropArgs builds the final DROP inside a dedicated chain (INPUT or FORWARD;
-// callers pass the resolved chain name). Because it is the LAST rule in a chain
-// that is only entered for `-i <bridge>` traffic and the ESTABLISHED accept
-// precedes it, it is the default-deny — reachable regardless of surrounding rules
-// in the parent chain.
-func dropArgs(verb, chain string) []string {
-	return []string{"-w", verb, chain, "-j", targetDROP}
+// buildChains installs all of a bridge's chains for one address family.
+func buildChains(f iptables.Family, r *ruleParams, v6 bool) error {
+	for _, c := range bridgeChains {
+		if err := f.Build(c.on(r.bridge), chainRules(c, r, v6)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// chainsApplied reports whether all of a bridge's chains are complete for one
+// address family: each jump and every rule.
+//
+// Where a jump sits in its parent chain is not checked: the mangle chains drop
+// disallowed guest traffic before the filter table sees it, so a rule ahead of
+// a filter-table jump cannot let it through.
+func chainsApplied(f iptables.Family, r *ruleParams, v6 bool) bool {
+	for _, c := range bridgeChains {
+		if !f.Applied(c.on(r.bridge), chainRules(c, r, v6)) {
+			return false
+		}
+	}
+	return true
+}
+
+// flushChains removes all of a bridge's chains for one address family, and the
+// jumps to them. Missing jumps and chains count as done. Every chain is
+// attempted; the errors are joined so a teardown learns what survived.
+//
+// Because all of abox's rules live inside its own chains, never spliced into a
+// built-in one, teardown deletes whole objects and can never remove an
+// operator's rule, even one that happens to be `-i <bridge> ... -j DROP`.
+func flushChains(f iptables.Family, bridge string) error {
+	var errs []error
+	for _, c := range bridgeChains {
+		truncated, err := f.Remove(c.on(bridge), maxFlushRules)
+		if truncated {
+			logging.Audit("privilege-helper.flush", "warning", "excessive jumps for bridge, truncating",
+				"family", f.Name, "chain", c.name(bridge), "bridge", bridge, "limit", maxFlushRules)
+		}
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // Apply installs the host-side egress enforcement for a bridge (idempotent):
 //  1. NAT PREROUTING REDIRECT of guest DNS (the guest-facing port) to the
 //     dnsfilter port (udp+tcp).
-//  2. A dedicated per-bridge chain (see chainName) populated, IN ORDER, with:
-//     (a) a conntrack ESTABLISHED,RELATED ACCEPT (so host->guest SSH replies and
-//     other return traffic survive); (b) ACCEPTs for the dnsfilter port (udp+tcp),
-//     the httpfilter port (tcp) and ICMP — the guest->host traffic the guest needs
-//     (filter access, gateway ping); and (c) a final DROP. Everything not
-//     explicitly accepted is dropped. (Guests are statically addressed via
-//     cloud-init, so there is no DHCP rule.)
-//  3. A single jump `-I INPUT 1 -i <bridge> -j <chain>` at the TOP of INPUT.
+//  2. The bridge's four dedicated chains (see "Dedicated per-bridge chains"
+//     above and chainRules): the INPUT accepts and default-deny, the FORWARD
+//     default-deny, and the mangle-table copy of both.
+//  3. The same chains for IPv6, as a pure deny (see egress_ipv6_linux.go).
 //
-// Why a dedicated chain: all abox networks are host-only (no
-// uplink), so the topology already blocks guest->internet, but a guest can still
-// reach the HOST on non-filter ports, so the host itself must enforce the
-// guest->host deny. A bare DROP appended to the bottom of INPUT is UNREACHABLE on
-// any host that has an earlier broad accept (ufw/firewalld/docker commonly add
-// `-A INPUT ... -j ACCEPT`), silently killing the deny while the rule still exists.
-// Housing the whole set in a dedicated chain reached from INPUT position 1
-// guarantees the deny is evaluated before any other INPUT rule, and lets
-// teardown drop the entire chain instead of pattern-matching individual rules that
-// could collide with an operator's own INPUT rules.
+// Why the host must enforce this: all abox networks are host-only (no uplink),
+// so the topology already blocks guest->internet, but a guest can still reach
+// the HOST on non-filter ports.
 //
-// Safety: the chain is entered only for `-i <bridge>` traffic (guest->host) and
-// its ESTABLISHED/DNS/HTTP/ICMP accepts precede the DROP, so guest->host
-// keeps working. The chain never affects other interfaces or libvirt's dnsmasq.
-// guest->internet default-deny is provided by the host-only topology plus the
-// FORWARD chain (see Apply's buildFwdChain); for libvirt the nwfilter remains an
-// additional independent internet default-deny.
+// Safety: the chains are entered only for `-i <bridge>` traffic and pass
+// ESTABLISHED/DNS/HTTP/ICMP before the DROP, so guest->host keeps working. They
+// never affect other interfaces or libvirt's dnsmasq.
 //
 // The permitted set is driven entirely by the request (see backend.EgressPolicy),
 // so the iptables and nwfilter halves cannot drift.
 //
-// TODO(real-host): validate dedicated-chain ordering/conntrack on a real host
-//
 // If the full desired rule set is already present, Apply is a no-op so repeated
 // applies (e.g. the start + secure phases of `abox up`) neither churn rules nor
-// momentarily drop the live REDIRECT. Otherwise the chain is (re)created and its
-// contents rebuilt cleanly; on any failure all rules for the bridge are flushed so
-// no partial state is left behind.
+// momentarily drop the live REDIRECT. Otherwise the chains are (re)created and
+// their contents rebuilt cleanly; on any failure all rules for the bridge are
+// flushed so no partial state is left behind.
 func (s *EgressServer) Apply(ctx context.Context, req *rpc.EgressReq) (*rpc.Empty, error) {
 	if err := authorizeBridge(s.allowedUID, req, egressApply); err != nil {
 		return nil, err
@@ -463,21 +510,15 @@ func (s *EgressServer) Apply(ctx context.Context, req *rpc.EgressReq) (*rpc.Empt
 	if s.alreadyApplied(r) {
 		return &rpc.Empty{}, nil
 	}
-
+	rollback := func() {
+		_ = s.flushNATRules(r)
+		_ = flushChains(familyV4(), r.bridge)
+		_ = s.flushV6Chains(r)
+	}
 	// Clear any stale rules for this bridge first (e.g. a filter restarted on a
 	// different port). Best-effort: a stale-clear failure here is not fatal to a
 	// fresh apply, so the flush errors are intentionally ignored (unlike Remove).
-	_ = s.flushNATRules(r)
-	_ = s.flushChainRules(inputChain, r)
-	_ = s.flushChainRules(forwardChain, r)
-	_ = s.flushV6Chains(r)
-
-	rollback := func() {
-		_ = s.flushNATRules(r)
-		_ = s.flushChainRules(inputChain, r)
-		_ = s.flushChainRules(forwardChain, r)
-		_ = s.flushV6Chains(r)
-	}
+	rollback()
 
 	// NAT PREROUTING REDIRECT guestDNS -> dnsfilter port, for udp and tcp.
 	for _, proto := range []string{protoUDP, protoTCP} {
@@ -487,24 +528,17 @@ func (s *EgressServer) Apply(ctx context.Context, req *rpc.EgressReq) (*rpc.Empt
 		}
 	}
 
-	// Build the dedicated per-bridge chain and jump to it from the top of INPUT.
-	if err := s.buildChain(r); err != nil {
-		rollback()
-		return nil, err
-	}
-
-	// Add the host-side FORWARD default-deny for EVERY abox-managed bridge
-	// (defense-in-depth).
+	// The four per-bridge chains: the INPUT accepts and default-deny, the
+	// FORWARD default-deny, and the mangle-table copy of both.
 	//
-	// Invariant: all abox networks are host-only (no uplink); the host originates
-	// all egress on the guest's behalf and NOTHING the guest sends is ever
-	// forwarded/masqueraded — DNS terminates at the gateway dnsfilter
-	// (REDIRECT->INPUT), HTTP/HTTPS at the host proxy (guest->gateway INPUT), abox
-	// forward uses SSH tunnels (not DNAT), mount uses sshfs. The FORWARD
-	// default-deny is therefore defense-in-depth on top of the host-only topology;
-	// for libvirt the nwfilter remains an additional independent guest->internet
-	// default-deny.
-	if err := s.buildFwdChain(r); err != nil {
+	// The FORWARD deny is defense-in-depth. All abox networks are host-only (no
+	// uplink); the host originates all egress on the guest's behalf and nothing
+	// the guest sends is ever forwarded or masqueraded: DNS terminates at the
+	// gateway dnsfilter (REDIRECT->INPUT), HTTP/HTTPS at the host proxy
+	// (guest->gateway INPUT), abox forward uses SSH tunnels (not DNAT), mount
+	// uses sshfs. For libvirt the nwfilter remains an additional independent
+	// guest->internet default-deny.
+	if err := buildChains(familyV4(), r, false); err != nil {
 		rollback()
 		return nil, err
 	}
@@ -518,110 +552,6 @@ func (s *EgressServer) Apply(ctx context.Context, req *rpc.EgressReq) (*rpc.Empt
 	}
 
 	return &rpc.Empty{}, nil
-}
-
-// buildChain (re)creates the dedicated per-bridge chain, populates it in order
-// (ESTABLISHED accept, the DNS/HTTP/ICMP accepts, final DROP), and ensures a
-// single jump to it exists at the top of INPUT. It is idempotent: the chain is
-// flushed before repopulating, and the jump is inserted only if not already
-// present, so a re-Apply never stacks a second jump.
-func (s *EgressServer) buildChain(r *ruleParams) error {
-	// Ensure the chain exists (ignore "already exists"), then flush it so its
-	// contents are rebuilt cleanly.
-	if err := s.ensureChain(inputChain, r.bridge); err != nil {
-		return err
-	}
-	if _, err := iptablesRun("-w", "-F", inputChain.name(r.bridge)); err != nil {
-		return fmt.Errorf("iptables flush chain failed: %w", err)
-	}
-
-	// Populate the chain in order. Appends keep the ESTABLISHED accept first and
-	// the DROP last.
-	if err := s.appendRule(establishedArgs("-A", inputChain.name(r.bridge))); err != nil {
-		return err
-	}
-	for _, proto := range []string{protoUDP, protoTCP} {
-		// DNS accepts carry NO -d: the NAT REDIRECT rewrites the destination to
-		// loopback before INPUT, so pinning to the gateway would never match.
-		if err := s.appendRule(chainAcceptArgs("-A", r.bridge, proto, r.dnsPort, "")); err != nil {
-			return err
-		}
-	}
-	// HTTP and ICMP are addressed to the gateway directly (no NAT rewrite), so
-	// pin them to -d <gateway> to prevent reaching any other host IP on the port.
-	if err := s.appendRule(chainAcceptArgs("-A", r.bridge, protoTCP, r.httpPort, r.gateway)); err != nil {
-		return err
-	}
-	if err := s.appendRule(chainICMPAcceptArgs("-A", r.bridge, r.gateway)); err != nil {
-		return err
-	}
-	if err := s.appendRule(dropArgs("-A", inputChain.name(r.bridge))); err != nil {
-		return err
-	}
-
-	// Ensure exactly one jump to the chain at the top of INPUT.
-	return s.ensureJump(inputChain, r.bridge)
-}
-
-// ensureChain creates the dedicated chain for the given family/bridge, treating
-// an "already exists" error as success (iptables -N is not idempotent on its own).
-func (s *EgressServer) ensureChain(c chainSpec, bridge string) error {
-	chain := c.name(bridge)
-	if _, err := iptablesRun("-w", "-N", chain); err != nil {
-		// -N fails if the chain exists; a subsequent -F/-L confirms it is usable.
-		// Probe with a list to distinguish "already exists" from a real failure.
-		if _, lerr := iptablesList("-w", "-S", chain); lerr != nil {
-			return fmt.Errorf("iptables create %s chain failed: %w", c.parent, err)
-		}
-	}
-	return nil
-}
-
-// appendRule appends a single rule (already including its own -A <chain> verb) and
-// surfaces the combined output on failure.
-func (s *EgressServer) appendRule(args []string) error {
-	if output, err := iptablesRun(args...); err != nil {
-		return fmt.Errorf("iptables append to chain failed: %s: %w", string(output), err)
-	}
-	return nil
-}
-
-// ensureJump inserts the parent->chain jump at position 1 if it is not already
-// present, so a re-Apply never stacks a duplicate jump. The parent chain name in
-// the error text is taken from the chainSpec (INPUT / FORWARD).
-func (s *EgressServer) ensureJump(c chainSpec, bridge string) error {
-	if ruleExists(c.jumpArgs("-C", bridge)...) {
-		return nil
-	}
-	if output, err := iptablesRun(c.insertJumpArgs(bridge)...); err != nil {
-		return fmt.Errorf("iptables insert %s jump failed: %s: %w", c.parent, string(output), err)
-	}
-	return nil
-}
-
-// buildFwdChain (re)creates the dedicated per-bridge FORWARD chain, populates it
-// in order (ESTABLISHED accept, final DROP), and ensures a single jump to it at
-// the top of FORWARD. It mirrors buildChain: idempotent (flushed before
-// repopulating, jump inserted only if absent). Called for every abox-managed
-// bridge.
-func (s *EgressServer) buildFwdChain(r *ruleParams) error {
-	if err := s.ensureChain(forwardChain, r.bridge); err != nil {
-		return err
-	}
-	if _, err := iptablesRun("-w", "-F", forwardChain.name(r.bridge)); err != nil {
-		return fmt.Errorf("iptables flush FORWARD chain failed: %w", err)
-	}
-
-	// ESTABLISHED,RELATED first so return traffic for an inbound port-forward
-	// survives; DROP last as the default-deny.
-	if err := s.appendRule(establishedArgs("-A", forwardChain.name(r.bridge))); err != nil {
-		return err
-	}
-	if err := s.appendRule(dropArgs("-A", forwardChain.name(r.bridge))); err != nil {
-		return err
-	}
-
-	return s.ensureJump(forwardChain, r.bridge)
 }
 
 // Verify reports whether the complete egress rule set described by the request
@@ -640,40 +570,13 @@ func (s *EgressServer) Verify(ctx context.Context, req *rpc.EgressReq) (*rpc.Boo
 }
 
 // alreadyApplied reports whether the complete desired egress rule set is present
-// for the bridge (used to make Apply an idempotent no-op and to back Verify).
-//
-// It checks (a) the NAT REDIRECT (udp+tcp), (b) the INPUT->chain jump exists, and
-// (c) the dedicated chain contains every expected rule. Because the jump is at
-// INPUT position 1 and the chain is self-contained, existence of these rules ==
-// enforcement (reachability is guaranteed by construction), so no separate
-// reachability check is needed.
-//
-// It ADDITIONALLY requires the FORWARD default-deny (jump + chain ESTABLISHED
-// accept + DROP) for EVERY abox-managed bridge, since the FORWARD chain is now
-// built for all bridges (see Apply).
+// for the bridge (used to make Apply an idempotent no-op and to back Verify):
+// the NAT REDIRECT (udp+tcp), all four IPv4 chains, and the IPv6 chains.
 func (s *EgressServer) alreadyApplied(r *ruleParams) bool {
-	applied := ruleExists(natRedirectArgs("-C", r.bridge, protoUDP, r.guestDNS, r.dnsPort)...) &&
+	return ruleExists(natRedirectArgs("-C", r.bridge, protoUDP, r.guestDNS, r.dnsPort)...) &&
 		ruleExists(natRedirectArgs("-C", r.bridge, protoTCP, r.guestDNS, r.dnsPort)...) &&
-		ruleExists(inputChain.jumpArgs("-C", r.bridge)...) &&
-		ruleExists(establishedArgs("-C", inputChain.name(r.bridge))...) &&
-		ruleExists(chainAcceptArgs("-C", r.bridge, protoUDP, r.dnsPort, "")...) &&
-		ruleExists(chainAcceptArgs("-C", r.bridge, protoTCP, r.dnsPort, "")...) &&
-		ruleExists(chainAcceptArgs("-C", r.bridge, protoTCP, r.httpPort, r.gateway)...) &&
-		ruleExists(chainICMPAcceptArgs("-C", r.bridge, r.gateway)...) &&
-		ruleExists(dropArgs("-C", inputChain.name(r.bridge))...)
-	if !applied {
-		return false
-	}
-	return s.fwdApplied(r) && s.ipv6Applied(r)
-}
-
-// fwdApplied reports whether the FORWARD default-deny (jump + chain ESTABLISHED
-// accept + DROP) is fully present for a bridge. The FORWARD chain is built for
-// every abox-managed bridge, so this is part of the "applied" set for all bridges.
-func (s *EgressServer) fwdApplied(r *ruleParams) bool {
-	return ruleExists(forwardChain.jumpArgs("-C", r.bridge)...) &&
-		ruleExists(establishedArgs("-C", forwardChain.name(r.bridge))...) &&
-		ruleExists(dropArgs("-C", forwardChain.name(r.bridge))...)
+		chainsApplied(familyV4(), r, false) &&
+		s.ipv6Applied(r)
 }
 
 // addNATRedirect adds and verifies a NAT PREROUTING REDIRECT rule that relocates
@@ -703,7 +606,7 @@ func (s *EgressServer) Remove(ctx context.Context, req *rpc.EgressReq) (*rpc.Emp
 
 	// Surface flush failures so the teardown caller learns that stale host rules
 	// may have survived (unlike Apply, where stale-clearing is best-effort).
-	if err := errors.Join(s.flushNATRules(r), s.flushChainRules(inputChain, r), s.flushChainRules(forwardChain, r), s.flushV6Chains(r)); err != nil {
+	if err := errors.Join(s.flushNATRules(r), flushChains(familyV4(), r.bridge), s.flushV6Chains(r)); err != nil {
 		return nil, err
 	}
 
@@ -772,68 +675,10 @@ func (s *EgressServer) flushNATRules(r *ruleParams) error {
 //
 // The bridge is matched as a whole field so a prefix bridge (abox-dev) does not
 // also match abox-dev2. The guest DNS dport is matched as a whole field (trailing
-// space) so "--dport 53" does not also match "--dport 5353" (mirrors
-// inputRuleIsAbox). The dport + REDIRECT scopes the match to abox's own redirect
+// space) so "--dport 53" does not also match "--dport 5353". The dport + REDIRECT scopes the match to abox's own redirect
 // rules, while still catching a stale redirect to a now-defunct dnsfilter port.
 func natRuleIsAbox(line string, r *ruleParams) bool {
 	return ruleTargetsBridge(line, r.bridge) &&
 		strings.Contains(line, "--dport "+r.guestDNS+" ") &&
 		strings.Contains(line, "-j REDIRECT")
-}
-
-// flushChainRules tears down abox's default-deny for a bridge in the given family
-// (INPUT or FORWARD) by removing the dedicated chain and the jump to it
-// (idempotent). Because ALL of abox's rules for the family live inside the
-// dedicated chain — never spliced into the parent chain itself — teardown is a
-// whole-object delete: (1) remove every parent->chain jump, (2) flush the chain,
-// (3) delete the chain. abox never pattern-matches individual
-// parent-chain rules for deletion, so it can NEVER remove an operator's own rule
-// (even one that happens to be `-i <bridge> ... -j DROP`).
-//
-// It is the chain-side counterpart to flushNATRules and, for the FORWARD family,
-// handles a bridge that never had a FORWARD chain installed gracefully
-// (removeAllJumps / deleteNamedChain treat "absent" as done). See flushNATRules
-// for -S parsing safety analysis (only the jump-removal loop parses -S here).
-func (s *EgressServer) flushChainRules(c chainSpec, r *ruleParams) error {
-	if err := s.removeAllJumps(c, r.bridge); err != nil {
-		return err
-	}
-	return s.deleteNamedChain(c.name(r.bridge))
-}
-
-// removeAllJumps deletes every `-i <bridge> -j <chain>` jump from the family's
-// parent chain (INPUT or FORWARD). It loops so a (pathological) stacked jump is
-// fully cleared, bounded by maxFlushRules. A "does not exist" delete is treated as
-// done (nothing left to remove).
-func (s *EgressServer) removeAllJumps(c chainSpec, bridge string) error {
-	for range maxFlushRules {
-		if !ruleExists(c.jumpArgs("-C", bridge)...) {
-			return nil
-		}
-		if _, err := iptablesRun(c.jumpArgs("-D", bridge)...); err != nil {
-			return fmt.Errorf("deleting %s jump for bridge %s: %w", c.parent, bridge, err)
-		}
-	}
-	logging.Audit("privilege-helper.flush", "warning", fmt.Sprintf("excessive %s jumps for bridge, truncating", c.parent), "bridge", bridge, "limit", maxFlushRules)
-	return nil
-}
-
-// deleteNamedChain flushes and deletes a dedicated per-bridge chain by its
-// resolved name (idempotent). A chain that does not exist is success (nothing to
-// delete); a chain that still has references would fail -X, but the caller's
-// jump-removal (removeAllJumps) has already cleared the only reference abox
-// creates. It serves both the INPUT and FORWARD chains (see chainSpec.name);
-// callers pass the already-resolved name.
-func (s *EgressServer) deleteNamedChain(chain string) error {
-	// If the chain does not exist, there is nothing to do.
-	if _, err := iptablesList("-w", "-S", chain); err != nil {
-		return nil //nolint:nilerr // a missing chain is success (nothing to delete)
-	}
-	if _, err := iptablesRun("-w", "-F", chain); err != nil {
-		return fmt.Errorf("flushing chain %s: %w", chain, err)
-	}
-	if _, err := iptablesRun("-w", "-X", chain); err != nil {
-		return fmt.Errorf("deleting chain %s: %w", chain, err)
-	}
-	return nil
 }

@@ -62,7 +62,7 @@ func (e *EgressController) Define(ctx context.Context, inst *config.Instance, p 
 		if newlyDefined {
 			_ = virsh.DeleteNWFilter(filterName(inst.Name))
 		}
-		return fmt.Errorf("failed to install host egress rules: %w", err)
+		return egress.WrapApplyError("failed to install host egress rules", err)
 	}
 
 	return nil
@@ -86,7 +86,7 @@ func (e *EgressController) Apply(ctx context.Context, inst *config.Instance) err
 func (e *EgressController) Remove(ctx context.Context, inst *config.Instance) error {
 	// Flush host-side rules first so they never outlive the nwfilter.
 	manualCleanup := "leftover rules are inert while the VM is stopped and are flushed by the next 'abox start' or 'abox remove'; to inspect them now: " +
-		"iptables -t nat -S | grep " + inst.Bridge + "; iptables -S | grep " + inst.Bridge + "; ip6tables -S | grep " + inst.Bridge
+		"iptables-save | grep " + inst.Bridge + "; ip6tables-save | grep " + inst.Bridge
 	if enf, err := e.Enforcer(); err != nil {
 		backend.WarnEgressLeak("could not acquire egress enforcer to flush host rules; host iptables rules for the bridge may remain",
 			inst.Name, "bridge", inst.Bridge, manualCleanup, err)

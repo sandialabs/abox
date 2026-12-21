@@ -64,10 +64,26 @@ func TestApplyFailsClosedWhenIPv6LiveButIp6tablesMissing(t *testing.T) {
 	if _, err := s.Apply(context.Background(), testEgressReq()); err == nil {
 		t.Fatal("Apply must fail closed when IPv6 is live but ip6tables is missing")
 	}
-	// Rollback should have flushed the IPv4 rules it installed (best-effort);
-	// at minimum no v6 rules were issued.
 	if len(f.v6RunCalls) != 0 {
 		t.Errorf("no ip6tables calls expected when ip6tables is unavailable, got: %v", f.v6RunCalls)
+	}
+	// The rollback removed the IPv4 rules already installed, mangle included:
+	// every chain is gone and no jump is left pointing at one.
+	for chain := range f.chains {
+		t.Errorf("chain left behind by the failed Apply: %s", chain)
+	}
+	for _, key := range []string{
+		strings.Join(inputChain.jumpArgs("-C", testBridge), " "),
+		strings.Join(forwardChain.jumpArgs("-C", testBridge), " "),
+		strings.Join(mangleJumpArgs("-C", mangleInputChain, testBridge), " "),
+		strings.Join(mangleJumpArgs("-C", mangleForwardChain, testBridge), " "),
+	} {
+		if f.present[key] {
+			t.Errorf("jump left behind by the failed Apply: %s", key)
+		}
+	}
+	if !f.ranWith(mangleArgs("-N", mangleInputChain.name(testBridge))...) {
+		t.Error("test premise: the mangle chains should have been built before the IPv6 step failed")
 	}
 }
 
