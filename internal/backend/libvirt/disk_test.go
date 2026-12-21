@@ -4,6 +4,8 @@ package libvirt
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"github.com/sandialabs/abox/internal/backend"
 	"github.com/sandialabs/abox/internal/backend/mock"
 	"github.com/sandialabs/abox/internal/config"
+	"github.com/sandialabs/abox/internal/images"
 	"github.com/sandialabs/abox/internal/qemuimg"
 )
 
@@ -716,4 +719,172 @@ func TestEnsureStorageRootRequiresExistingParent(t *testing.T) {
 	if err := m.ensureStorageRoot(context.Background(), &config.Instance{StorageDir: custom}); err != nil {
 		t.Fatalf("ensureStorageRoot(existing root): %v", err)
 	}
+}
+
+// unreadableBase sets up a stored base the caller cannot read (as after a VM
+// run under libvirt's dynamic ownership) and a copy in the user cache.
+func unreadableBase(t *testing.T, storedContent, cachedContent string) (*config.Paths, string) {
+	t.Helper()
+	if os.Getuid() == 0 {
+		t.Skip("root can read any file")
+	}
+	paths := diskPaths(t)
+	for _, d := range []string{paths.BaseImages, paths.UserBaseImages} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := fullInstance().Base + ".qcow2"
+	stored := filepath.Join(paths.BaseImages, name)
+	if err := os.WriteFile(stored, []byte(storedContent), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(paths.UserBaseImages, name), []byte(cachedContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return paths, stored
+}
+
+func TestRepairUnreadableBase_ReplacesFromCache(t *testing.T) {
+	paths, stored := unreadableBase(t, "base-image-bytes", "base-image-bytes")
+	if err := repairUnreadableBase(stored, paths); err != nil {
+		t.Fatalf("repairUnreadableBase: %v", err)
+	}
+	got, err := os.ReadFile(stored)
+	if err != nil {
+		t.Fatalf("base still unreadable: %v", err)
+	}
+	if string(got) != "base-image-bytes" {
+		t.Errorf("stored base content = %q", got)
+	}
+	if info, _ := os.Stat(stored); info.Mode().Perm() != roFileMode {
+		t.Errorf("stored base mode = %v, want %v", info.Mode().Perm(), os.FileMode(roFileMode))
+	}
+}
+
+// The repair leaves a digest record, so the next replacement is decided by
+// content rather than size.
+func TestRepairUnreadableBase_RecordsDigest(t *testing.T) {
+	paths, stored := unreadableBase(t, "base-image-bytes", "base-image-bytes")
+	if err := repairUnreadableBase(stored, paths); err != nil {
+		t.Fatalf("repairUnreadableBase: %v", err)
+	}
+	sum := sha256.Sum256([]byte("base-image-bytes"))
+	if got, ok := images.ReadDigestRecord(stored); !ok || got != hex.EncodeToString(sum[:]) {
+		t.Errorf("digest record = %q, %v; want the image's SHA-256", got, ok)
+	}
+}
+
+// A cached image of the same size but different content is a different image.
+// With a record of what was stored, that is caught.
+func TestRepairUnreadableBase_RefusesSameSizeDifferentContent(t *testing.T) {
+	paths, stored := unreadableBase(t, "stored image v1", "cached image v2")
+	// Record the stored image as it was when readable; chmod does not touch the
+	// size or mtime the record is bound to.
+	sum := sha256.Sum256([]byte("stored image v1"))
+	if err := images.WriteDigestRecord(stored, hex.EncodeToString(sum[:]), mustStat(t, stored)); err != nil {
+		t.Fatal(err)
+	}
+	err := repairUnreadableBase(stored, paths)
+	if err == nil || !strings.Contains(err.Error(), "is not readable") {
+		t.Fatalf("err = %v, want a not-readable error", err)
+	}
+	if _, rerr := os.ReadFile(stored); rerr == nil {
+		t.Error("stored base was replaced by a different image of the same size")
+	}
+	if entries, _ := os.ReadDir(paths.BaseImages); len(entries) != 2 {
+		t.Errorf("refused repair left files behind: %v", entries)
+	}
+}
+
+// With a record, the same image is restored whatever else is true of the cache.
+func TestInstallBase_ReplacesMatchingRecordedImage(t *testing.T) {
+	paths, stored := unreadableBase(t, "the image", "the image")
+	sum := sha256.Sum256([]byte("the image"))
+	if err := images.WriteDigestRecord(stored, hex.EncodeToString(sum[:]), mustStat(t, stored)); err != nil {
+		t.Fatal(err)
+	}
+	cached := filepath.Join(paths.UserBaseImages, filepath.Base(stored))
+	if err := installBase(cached, stored); err != nil {
+		t.Fatalf("installBase: %v", err)
+	}
+	if got, err := os.ReadFile(stored); err != nil || string(got) != "the image" {
+		t.Errorf("stored base = %q, %v", got, err)
+	}
+	if _, ok := images.ReadDigestRecord(stored); !ok {
+		t.Error("the record does not apply to the newly installed image")
+	}
+}
+
+// A first install has nothing to compare with and records what it installed.
+func TestInstallBase_FirstInstallRecords(t *testing.T) {
+	paths, stored := unreadableBase(t, "x", "fresh image")
+	if err := os.Remove(stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := installBase(filepath.Join(paths.UserBaseImages, filepath.Base(stored)), stored); err != nil {
+		t.Fatalf("installBase: %v", err)
+	}
+	sum := sha256.Sum256([]byte("fresh image"))
+	if got, ok := images.ReadDigestRecord(stored); !ok || got != hex.EncodeToString(sum[:]) {
+		t.Errorf("digest record = %q, %v", got, ok)
+	}
+}
+
+// A stored base the caller owns and can read gets a record the first time
+// EnsureBaseImage sees it, so stores from before records existed gain one.
+func TestRecordStoredBase(t *testing.T) {
+	stored := filepath.Join(t.TempDir(), "base.qcow2")
+	if err := os.WriteFile(stored, []byte("old store"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recordStoredBase(stored)
+	sum := sha256.Sum256([]byte("old store"))
+	if got, ok := images.ReadDigestRecord(stored); !ok || got != hex.EncodeToString(sum[:]) {
+		t.Errorf("digest record = %q, %v", got, ok)
+	}
+}
+
+// Without a record, a cached image of a different size is a different image:
+// swapping it in under existing disks would corrupt them.
+func TestRepairUnreadableBase_RefusesDifferentCache(t *testing.T) {
+	paths, stored := unreadableBase(t, "base-image-bytes", "a newer, different image")
+	err := repairUnreadableBase(stored, paths)
+	if err == nil || !strings.Contains(err.Error(), "is not readable") {
+		t.Fatalf("err = %v, want a not-readable error", err)
+	}
+	if _, rerr := os.ReadFile(stored); rerr == nil {
+		t.Error("stored base was replaced despite the size mismatch")
+	}
+}
+
+func TestRepairUnreadableBase_LeavesOtherCasesAlone(t *testing.T) {
+	paths, stored := unreadableBase(t, "x", "x")
+	// Readable: nothing to do.
+	if err := os.Chmod(stored, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := repairUnreadableBase(stored, paths); err != nil {
+		t.Errorf("readable base: %v", err)
+	}
+	// A backing file outside the base store is not ours to replace.
+	outside := filepath.Join(t.TempDir(), "elsewhere.qcow2")
+	if err := os.WriteFile(outside, []byte("x"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := repairUnreadableBase(outside, paths); err != nil {
+		t.Errorf("backing file outside the base store: %v", err)
+	}
+	if _, err := os.ReadFile(outside); err == nil {
+		t.Error("a backing file outside the base store was modified")
+	}
+}
+
+func mustStat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
 }

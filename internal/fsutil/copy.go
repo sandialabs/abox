@@ -2,6 +2,8 @@
 package fsutil
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -37,18 +39,55 @@ var reflink = reflinkClone
 // dst already exists this replaces it (and its mode) rather than truncating it in
 // place.
 func CopyFile(src, dst string) error {
+	_, _, err := copyFile(src, dst, false, nil)
+	return err
+}
+
+// CopyFileChecked copies like CopyFile and returns the hex SHA-256 of the bytes
+// it wrote, with the size and times of the file it wrote them to. Before dst is
+// replaced, accept (if not nil) is called with that digest; an error from it is
+// returned and dst is left as it was.
+//
+// Both are taken from the temp file that is then renamed into place, not from
+// src and not from dst afterwards, so they describe exactly the file this call
+// installed, even if src is rewritten while the copy runs or dst is replaced
+// again straight after it.
+func CopyFileChecked(src, dst string, accept func(sha256hex string) error) (sha256hex string, written os.FileInfo, err error) {
+	return copyFile(src, dst, true, accept)
+}
+
+// checkedDigest returns the hex SHA-256 of everything in f, after offering it
+// to accept (if not nil), whose error it passes on.
+func checkedDigest(f *os.File, accept func(sha256hex string) error) (string, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	if err := copyContents(h, f); err != nil {
+		return "", err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if accept != nil {
+		if err := accept(sum); err != nil {
+			return "", err
+		}
+	}
+	return sum, nil
+}
+
+func copyFile(src, dst string, digest bool, accept func(sha256hex string) error) (string, os.FileInfo, error) {
 	// Lstat (not Stat) so a symlinked src is rejected rather than followed.
 	info, err := os.Lstat(src)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("source is not a regular file: %s", src)
+		return "", nil, fmt.Errorf("source is not a regular file: %s", src)
 	}
 
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	defer in.Close()
 
@@ -56,7 +95,7 @@ func CopyFile(src, dst string) error {
 	// cross-directory rename would not be, and could fail with EXDEV).
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".copy-*")
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	tmpPath := tmp.Name()
 
@@ -73,7 +112,7 @@ func CopyFile(src, dst string) error {
 	// unsupported, in which case we fall back to a buffered copy.
 	if err := reflink(tmp, in); err != nil {
 		if err := copyContents(tmp, in); err != nil {
-			return err
+			return "", nil, err
 		}
 	}
 
@@ -83,17 +122,28 @@ func CopyFile(src, dst string) error {
 	// widening a 0600 image to world-rw on copy (e.g. an exported snapshot written
 	// to a user-chosen path outside the 0700 storage tree).
 	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
-		return err
+		return "", nil, err
 	}
 	if err := tmp.Sync(); err != nil {
-		return err
+		return "", nil, err
+	}
+
+	var sum string
+	if digest {
+		if sum, err = checkedDigest(tmp, accept); err != nil {
+			return "", nil, err
+		}
+	}
+	written, err := tmp.Stat()
+	if err != nil {
+		return "", nil, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return "", nil, err
 	}
 
 	if err := os.Rename(tmpPath, dst); err != nil {
-		return err
+		return "", nil, err
 	}
 	success = true
 
@@ -104,5 +154,5 @@ func CopyFile(src, dst string) error {
 		_ = d.Sync()
 		_ = d.Close()
 	}
-	return nil
+	return sum, written, nil
 }

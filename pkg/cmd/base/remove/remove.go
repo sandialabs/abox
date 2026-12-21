@@ -146,6 +146,9 @@ func removeLibvirtCopy(ctx context.Context, opts *Options, name, libvirtImage st
 	// Delete the stored base image. Storage is user-owned, so this runs
 	// unprivileged.
 	err = os.RemoveAll(libvirtImage)
+	if err == nil {
+		images.RemoveDigestRecord(libvirtImage)
+	}
 	unlock.Close()
 	if err != nil {
 		return fmt.Errorf("failed to remove base image: %w", err)
