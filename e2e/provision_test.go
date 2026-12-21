@@ -7,26 +7,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
-// TestProvision tests the provision command.
-func TestProvision(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
+// testProvision tests the provision command.
+func testProvision(t *testing.T, inst *testInstance) {
+	env := inst.env
 
 	// Create temp directory for test scripts
 	tempDir, err := os.MkdirTemp("", "abox-e2e-provision-")
@@ -123,23 +108,6 @@ fi
 		result := env.mustRun("provision", inst.name, "-s", scriptPath, "--overlay", overlayDir)
 		if !strings.Contains(result.Stdout, "OVERLAY_CONTENT=overlay content") {
 			t.Errorf("Expected overlay content to be read, got: %s", result.Stdout)
-		}
-	})
-
-	t.Run("requires-running", func(t *testing.T) {
-		env, inst := env.sub(t), inst.sub(t)
-		// Stop the instance
-		inst.forceStop()
-
-		scriptPath := filepath.Join(tempDir, "basic.sh")
-		result := env.run("provision", inst.name, "-s", scriptPath)
-		if result.Success() {
-			t.Error("Provision should fail when instance is not running")
-		}
-		// The error message should indicate the instance is not running
-		output := result.Stdout + result.Stderr
-		if !strings.Contains(output, "not running") && !strings.Contains(output, "must be running") {
-			t.Errorf("Expected error about instance not running, got: %s", output)
 		}
 	})
 }

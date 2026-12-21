@@ -10,24 +10,10 @@ import (
 	"time"
 )
 
-// TestMount tests the mount and unmount commands.
-func TestMount(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
+// testMount tests the mount and unmount commands.
+func testMount(t *testing.T, inst *testInstance) {
 	skipIfNoSSHFS(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
+	env := inst.env
 
 	// Create temp directory for mount points
 	tempDir, err := os.MkdirTemp("", "abox-e2e-mount-")
@@ -125,46 +111,15 @@ func TestMount(t *testing.T) {
 		// Verify both are unmounted by trying to list (should be empty or error)
 		// Just check the command succeeded - actual verification is complex
 	})
-
-	t.Run("requires-running", func(t *testing.T) {
-		env, inst := env.sub(t), inst.sub(t)
-		// Stop the instance
-		inst.forceStop()
-
-		mountPoint := filepath.Join(tempDir, "stopped-mount")
-		result := env.run("mount", "add", inst.name, mountPoint)
-		if result.Success() {
-			t.Error("Mount should fail when instance is not running")
-			// Clean up if it somehow succeeded
-			env.run("unmount", mountPoint)
-		}
-		output := result.Stdout + result.Stderr
-		if !strings.Contains(output, "not running") && !strings.Contains(output, "must be running") {
-			t.Errorf("Expected error about instance not running, got: %s", output)
-		}
-	})
 }
 
 // TestMountReconcileOnStart verifies that a mount left stale by `abox stop`
 // (the sshfs process dies with the VM, leaving a dead ENOTCONN FUSE endpoint)
 // is cleaned up and re-established by the next `abox start`.
 func TestMountReconcileOnStart(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
+	requireVMHost(t)
 	skipIfNoSSHFS(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
+	env, inst := bootInstance(t)
 
 	tempDir, err := os.MkdirTemp("", "abox-e2e-mount-")
 	if err != nil {

@@ -6,28 +6,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
-// TestTimesync verifies cloud-init installs the abox-timesync timer and that
+// testTimesync verifies cloud-init installs the abox-timesync timer and that
 // the guest exposes the RTC it depends on — the premise behind recovering the
 // clock after host sleep. See docs/troubleshooting.md.
-func TestTimesync(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
+func testTimesync(t *testing.T, inst *testInstance) {
 	// The timer is enabled by runcmd, so wait for cloud-init to finish.
 	inst.waitForCloudInit()
 

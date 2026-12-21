@@ -84,11 +84,6 @@ func writeTestBoxfile(t *testing.T, dir string, cfg testBoxfileConfig) {
 	}
 }
 
-// uniqueTestName generates a unique instance name for tests.
-func uniqueTestName() string {
-	return fmt.Sprintf("%s%d", testInstancePrefix, time.Now().UnixNano()%1000000)
-}
-
 // TestInit tests the abox init command.
 func TestInit(t *testing.T) {
 	env := newTestEnv(t)

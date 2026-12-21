@@ -17,17 +17,8 @@ import (
 // broken filter daemon exits non-zero and is reported as the failure, and
 // doctor recovers to 0 once `abox start` self-heals the instance.
 func TestDoctorExitCodes(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("instance did not become reachable over SSH")
-	}
+	requireVMHost(t)
+	env, inst := bootInstance(t)
 	inst.waitForCloudInit()
 
 	runDoctor := func() *runResult {
@@ -47,7 +38,7 @@ func TestDoctorExitCodes(t *testing.T) {
 	mustPass("cleanly stopped instance")
 
 	// Weird state: SIGKILL the HTTP filter so it cannot clean up, the same
-	// crash TestFilterCrashRecovery recovers from.
+	// crash testFilterCrashRecovery recovers from.
 	inst.start()
 	if !inst.waitForSSH(120 * time.Second) {
 		t.Fatal("instance did not become reachable over SSH after restart")

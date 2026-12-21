@@ -24,12 +24,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -89,27 +91,9 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 
-	// Find abox binary - prefer the one in the repo root
-	candidates := []string{
-		"./abox",
-		"../abox",
-		filepath.Join(os.Getenv("HOME"), ".local/bin/abox"),
-	}
-
-	var aboxPath string
-	for _, candidate := range candidates {
-		absPath, err := filepath.Abs(candidate)
-		if err != nil {
-			continue
-		}
-		if info, err := os.Stat(absPath); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			aboxPath = absPath
-			break
-		}
-	}
-
-	if aboxPath == "" {
-		t.Skip(hostNotReady + "abox binary not found - run 'go build -o abox ./cmd/abox' first")
+	aboxPath, err := findAboxBinary()
+	if err != nil {
+		t.Skip(hostNotReady + err.Error() + " - run 'go build -o abox ./cmd/abox' first")
 	}
 
 	return &testEnv{
@@ -265,11 +249,16 @@ type testInstance struct {
 	t    *testing.T
 }
 
+// uniqueTestName generates a unique instance name for tests.
+func uniqueTestName() string {
+	return fmt.Sprintf("%s%d", testInstancePrefix, time.Now().UnixNano()%1000000)
+}
+
 // newTestInstance creates a unique test instance name and registers cleanup.
 func (e *testEnv) newTestInstance() *testInstance {
 	e.t.Helper()
 
-	name := fmt.Sprintf("%s%d", testInstancePrefix, time.Now().UnixNano()%1000000)
+	name := uniqueTestName()
 
 	ti := &testInstance{
 		env:  e,
@@ -325,6 +314,61 @@ func (ti *testInstance) createWithArgs(args ...string) {
 	ti.t.Helper()
 	allArgs := append([]string{"create", ti.name}, args...)
 	ti.env.mustRunWithTimeout(longTimeout, allArgs...)
+}
+
+// requireVMHost skips a test that boots a VM where it cannot run: no usable
+// backend, no base image, or a -short run.
+func requireVMHost(t *testing.T) {
+	t.Helper()
+	skipIfBackendUnavailable(t)
+	skipIfNoConfiguredBaseImage(t)
+	skipInShortMode(t)
+}
+
+// bootInstance creates a default instance, starts it and waits until it
+// answers over SSH and its filters answer on their sockets. The instance is
+// removed when t ends. Callers skip first (requireVMHost).
+func bootInstance(t *testing.T) (*testEnv, *testInstance) {
+	t.Helper()
+	env := newTestEnv(t)
+	inst := env.newTestInstance()
+	inst.create()
+	inst.start()
+	inst.mustBeReady()
+	return env, inst
+}
+
+// mustBeReady fails the test unless the instance is running, answers over SSH
+// and both filters answer. Use it after any (re)start.
+func (ti *testInstance) mustBeReady() {
+	ti.t.Helper()
+	if !ti.waitForRunning(60 * time.Second) {
+		ti.t.Fatal("Instance did not start")
+	}
+	if !ti.waitForSSH(120 * time.Second) {
+		ti.t.Fatal("SSH did not become available")
+	}
+	ti.waitForFilters()
+}
+
+// waitForFilters fails the test unless the DNS and HTTP filters both answer a
+// status request within 30 seconds.
+func (ti *testInstance) waitForFilters() {
+	ti.t.Helper()
+	for _, filter := range []string{"dns", "http"} {
+		var r *runResult
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			r = ti.env.run(filter, "status", ti.name)
+			if r.Success() && strings.Contains(r.Stdout, "Mode:") {
+				break
+			}
+			if time.Now().After(deadline) {
+				ti.t.Fatalf("%s filter did not answer a status request: %v\n%s%s", filter, r.Err, r.Stdout, r.Stderr)
+			}
+			time.Sleep(time.Second)
+		}
+	}
 }
 
 // start starts the test instance.
@@ -492,6 +536,14 @@ func (ti *testInstance) allowlistAdd(domain string) {
 func (ti *testInstance) allowlistRemove(domain string) {
 	ti.t.Helper()
 	ti.env.mustRun("allowlist", "remove", ti.name, domain)
+}
+
+// allowlistHas reports whether an allowlist entry contains domain.
+func (ti *testInstance) allowlistHas(domain string) bool {
+	ti.t.Helper()
+	return slices.ContainsFunc(ti.allowlistList(), func(d string) bool {
+		return strings.Contains(d, domain)
+	})
 }
 
 // allowlistList returns the allowlist domains.
@@ -922,6 +974,21 @@ func dnsResolved(r *runResult) bool {
 		}
 	}
 	return r.Success()
+}
+
+// freeHostPort returns a TCP port that was free on the loopback address a
+// moment ago, for a test that needs a host port of its own.
+func freeHostPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("could not find a free host port: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	if err := l.Close(); err != nil {
+		t.Fatalf("close the probe listener: %v", err)
+	}
+	return port
 }
 
 // skipIfNoSSHFS skips the test if sshfs is not available.

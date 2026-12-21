@@ -22,6 +22,24 @@ Useful environment variables:
 | `ABOX_E2E_BASE` | Base image to create instances from |
 | `ABOX_BACKEND` | Backend under test (defaults to the registry default) |
 
+## Tests that share a VM (`TestRunningVM`)
+
+Booting a VM is most of what a short test costs, so the tests that need only
+a default instance that is running are subtests of `TestRunningVM` and share
+one. Between subtests the filter mode, allowlist, mounts and port forwards
+are put back the way they were at boot. After a subtest fails, the instance
+is replaced before the next one runs.
+
+```bash
+go test -tags e2e ./e2e -run 'TestRunningVM/DNSBlocking' -v   # one of them
+```
+
+A new test goes in the `runningVMTests` table in `running_vm_test.go` if it
+never stops the instance and leaves nothing that the reset does not undo.
+Otherwise make it a top-level test and boot its own instance with
+`bootInstance`. Commands that must refuse a stopped instance are checked in
+`TestRequiresRunning`, which creates an instance and never starts it.
+
 ## Nested-host tests (`TestNestedHost`)
 
 `TestNestedHost` runs abox on a disposable machine, so tests can do things

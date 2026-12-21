@@ -11,30 +11,11 @@ import (
 	"time"
 )
 
-// TestFilteredNetworkAllowsProxy tests that the network allows traffic through the proxy.
+// testFilteredNetworkAllowsProxy tests that the network allows traffic through the proxy.
 // Note: Security mode is always "filtered" - no open/closed modes exist.
-func TestFilteredNetworkAllowsProxy(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
-	// Add a domain to the allowlist
+func testFilteredNetworkAllowsProxy(t *testing.T, inst *testInstance) {
 	inst.allowlistAdd("example.com")
 
-	// Set filter to active mode
 	inst.setFilterMode("active")
 
 	// Try to make an HTTP request via proxy - should succeed.
@@ -48,27 +29,9 @@ func TestFilteredNetworkAllowsProxy(t *testing.T) {
 	}
 }
 
-// TestNetworkBlocksDirectAccess tests that direct network access is blocked.
+// testNetworkBlocksDirectAccess tests that direct network access is blocked.
 // Traffic must go through the proxy in filtered mode.
-func TestNetworkBlocksDirectAccess(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
-	// Set filter to active mode
+func testNetworkBlocksDirectAccess(t *testing.T, inst *testInstance) {
 	inst.setFilterMode("active")
 
 	// Try to ping a public IP directly - should fail (nwfilter blocks direct access)
@@ -128,23 +91,9 @@ func TestMITM_CACertGenerated(t *testing.T) {
 	}
 }
 
-// TestMITM_Enabled tests that MITM is enabled in the HTTP filter.
-func TestMITM_Enabled(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	// Give HTTP filter time to start
-	time.Sleep(5 * time.Second)
+// testMITMEnabled tests that MITM is enabled in the HTTP filter.
+func testMITMEnabled(t *testing.T, inst *testInstance) {
+	env := inst.env
 
 	// Check HTTP status - should show MITM is enabled
 	result := env.run("http", "status", inst.name)
@@ -158,25 +107,8 @@ func TestMITM_Enabled(t *testing.T) {
 	}
 }
 
-// TestMITM_CATrustedInVM tests that the CA certificate is installed in the VM's trust store.
-func TestMITM_CATrustedInVM(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
+// testMITMCATrustedInVM tests that the CA certificate is installed in the VM's trust store.
+func testMITMCATrustedInVM(t *testing.T, inst *testInstance) {
 	// Wait for cloud-init runcmd (runs update-ca-certificates).
 	inst.waitForCloudInit()
 
@@ -206,32 +138,13 @@ func TestMITM_CATrustedInVM(t *testing.T) {
 	}
 }
 
-// TestMITM_HTTPSAllowedDomain tests that HTTPS to an allowed domain works through MITM.
-func TestMITM_HTTPSAllowedDomain(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
+// testMITMHTTPSAllowedDomain tests that HTTPS to an allowed domain works through MITM.
+func testMITMHTTPSAllowedDomain(t *testing.T, inst *testInstance) {
 	// Wait for cloud-init runcmd (runs update-ca-certificates).
 	inst.waitForCloudInit()
 
-	// Add a domain to allowlist
 	inst.allowlistAdd("example.com")
 
-	// Set filter to active mode
 	inst.setFilterMode("active")
 
 	// Try HTTPS request to allowed domain.
@@ -249,30 +162,13 @@ func TestMITM_HTTPSAllowedDomain(t *testing.T) {
 	}
 }
 
-// TestMITM_HTTP2AllowedDomain tests that an HTTP/2 request to an allowed domain
+// testMITMHTTP2AllowedDomain tests that an HTTP/2 request to an allowed domain
 // works through the MITM proxy AND is actually served over h2. This exercises the
 // h2 ServeConn intercept path (the headline feature of this branch) end-to-end in
 // a real VM — the existing MITM e2e tests only drive HTTP/1.1. The client↔proxy
 // hop negotiates h2 via ALPN against the MITM, so curl reports http_version 2
 // regardless of the upstream's protocol; example.com keeps the host stable.
-func TestMITM_HTTP2AllowedDomain(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
+func testMITMHTTP2AllowedDomain(t *testing.T, inst *testInstance) {
 	// Wait for cloud-init runcmd (update-ca-certificates) so the VM trusts our CA.
 	inst.waitForCloudInit()
 
@@ -294,26 +190,8 @@ func TestMITM_HTTP2AllowedDomain(t *testing.T) {
 	}
 }
 
-// TestMITM_HTTPSBlockedDomain tests that HTTPS to a non-allowed domain is blocked.
-func TestMITM_HTTPSBlockedDomain(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
-	// Set filter to active mode
+// testMITMHTTPSBlockedDomain tests that HTTPS to a non-allowed domain is blocked.
+func testMITMHTTPSBlockedDomain(t *testing.T, inst *testInstance) {
 	inst.setFilterMode("active")
 
 	// Try HTTPS request to a domain NOT in the default allowlist
@@ -325,26 +203,8 @@ func TestMITM_HTTPSBlockedDomain(t *testing.T) {
 	}
 }
 
-// TestHTTPBlocksNonAllowlisted tests that HTTP requests to non-allowed domains get 403.
-func TestHTTPBlocksNonAllowlisted(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
-	// Set filter to active mode
+// testHTTPBlocksNonAllowlisted tests that HTTP requests to non-allowed domains get 403.
+func testHTTPBlocksNonAllowlisted(t *testing.T, inst *testInstance) {
 	inst.setFilterMode("active")
 
 	// HTTP request to non-allowed domain should get 403 from the proxy
@@ -359,9 +219,9 @@ func TestHTTPBlocksNonAllowlisted(t *testing.T) {
 	}
 }
 
-// TestDirectTCPToPublicIPDenied verifies that a direct TCP connection from the
+// testDirectTCPToPublicIPDenied verifies that a direct TCP connection from the
 // guest to a raw public IP (bypassing DNS/the proxy entirely) is denied. This
-// complements TestNetworkBlocksDirectAccess (which only exercises ICMP) by
+// complements testNetworkBlocksDirectAccess (which only exercises ICMP) by
 // exercising the TCP path against the nwfilter priority-999 default-deny. It is
 // topology-independent by design: on the current NAT topology the nwfilter drops
 // the packet, and after a host-only migration there is simply no route out, so
@@ -370,25 +230,7 @@ func TestHTTPBlocksNonAllowlisted(t *testing.T) {
 // would complete the TCP/TLS handshake and exit 0, so a non-zero exit proves the
 // direct path is blocked. We additionally assert a raw TCP connect (no TLS, via
 // the bash /dev/tcp probe) is refused, isolating the failure to the transport layer.
-func TestDirectTCPToPublicIPDenied(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
-	// Set filter to active mode (mirrors the other isolation tests).
+func testDirectTCPToPublicIPDenied(t *testing.T, inst *testInstance) {
 	inst.setFilterMode("active")
 
 	// Direct HTTPS to a raw public IP must fail. --max-time bounds the drop-induced
@@ -407,7 +249,7 @@ func TestDirectTCPToPublicIPDenied(t *testing.T) {
 	}
 }
 
-// TestPublicDNSResolverDenied verifies that the guest cannot use a public DNS
+// testPublicDNSResolverDenied verifies that the guest cannot use a public DNS
 // resolver to bypass the local dnsfilter. There are two distinct properties, and
 // the naive test (plain :53 to 8.8.8.8 must fail) is WRONG: the host DNS REDIRECT
 // (internal/privilege/helper.go) is destination-agnostic (it matches --dport 53
@@ -427,24 +269,7 @@ func TestDirectTCPToPublicIPDenied(t *testing.T) {
 //
 // Both properties are topology-independent: under host-only there is no route to
 // 8.8.8.8 at all, so (a) still fails and (b)'s :53 path still terminates locally.
-func TestPublicDNSResolverDenied(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
+func testPublicDNSResolverDenied(t *testing.T, inst *testInstance) {
 	// Both properties are asserted with nslookup because it is the only common
 	// guest tool that can target a specific server AND a specific port. getent
 	// cannot (it always uses the system resolver on :53). Skip cleanly if the
@@ -498,7 +323,7 @@ func TestPublicDNSResolverDenied(t *testing.T) {
 	})
 }
 
-// TestGuestToHostNonFilterPortIsolation verifies the guest→host boundary: the
+// testGuestToHostNonFilterPortIsolation verifies the guest→host boundary: the
 // guest may reach ONLY the DNS/HTTP filter ports on the gateway, and nothing
 // else. The negative half is the load-bearing part, so it must not pass for the
 // wrong reason: rather than probing a port with nothing listening (where a policy
@@ -512,24 +337,7 @@ func TestPublicDNSResolverDenied(t *testing.T) {
 // every base image, unlike python3 which is absent on almalinux-8), which cleanly
 // distinguishes an established handshake from a drop/timeout. Topology-independent:
 // the bound non-filter port is denied and the filter port reachable under host-only.
-func TestGuestToHostNonFilterPortIsolation(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
+func testGuestToHostNonFilterPortIsolation(t *testing.T, inst *testInstance) {
 	inst.setFilterMode("active")
 
 	gateway, _, httpPort := inst.gatewayAndPorts()
@@ -567,31 +375,14 @@ func TestGuestToHostNonFilterPortIsolation(t *testing.T) {
 	}
 }
 
-// TestEgressFailClosedRegression is the positive fail-closed guard for the
+// testEgressFailClosedRegression is the positive fail-closed guard for the
 // isolation changes: the most likely silent failure of a topology/firewall
 // change is breaking legitimate egress (fail-closed), which the negative tests
 // above cannot catch. It asserts the sanctioned paths all still work end to end:
 // the guest is reachable at its static IP, an allowlisted domain resolves, and both HTTP
 // and HTTPS to that domain succeed through the proxy. Topology-independent: these
 // must hold on the current NAT topology and after a host-only migration.
-func TestEgressFailClosedRegression(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
+func testEgressFailClosedRegression(t *testing.T, inst *testInstance) {
 	// HTTPS through the MITM proxy needs the guest to trust our CA, installed by
 	// cloud-init runcmd, which may finish after SSH is up.
 	inst.waitForCloudInit()

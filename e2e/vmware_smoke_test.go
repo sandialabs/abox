@@ -67,7 +67,7 @@ func TestVMwareSmoke(t *testing.T) {
 	}
 
 	// Core security seam: egress default-deny must be ENFORCED. Mirrors
-	// security_test.go's TestNetworkBlocksDirectAccess — a direct ping to a public
+	// security_test.go's testNetworkBlocksDirectAccess — a direct ping to a public
 	// IP must fail because the host-side FORWARD deny for the vmnet plus the
 	// no-uplink host-only network leave the guest with no direct route to the
 	// internet. Filtered egress is only permitted through the proxy.
