@@ -111,42 +111,11 @@ func (c *CloudInitContributor) Contribute() (*cloudinit.Contribution, error) {
     permissions: '0644'
     content: "4194304"`)
 
-	// Generate tracing policy: either curated kprobes or custom policy files
-	if len(c.Policies) > 0 {
-		// Custom policy files — embed each one
-		for i, policyPath := range c.Policies {
-			policyContent, err := os.ReadFile(policyPath)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read monitor policy %s: %w", policyPath, err)
-			}
-			writeFiles = append(writeFiles,
-				fmt.Sprintf(`  - path: /etc/tetragon/tetragon.tp.d/custom-%d.yaml
-    permissions: '0644'
-    content: |
-%s`, i, cloudinit.IndentLines(string(policyContent))))
-		}
-	} else {
-		// Curated kprobes — one TracingPolicy per kprobe for isolation.
-		// Tetragon fails an entire policy if any kprobe attachment fails,
-		// so per-kprobe policies prevent one broken kprobe from blocking all others.
-		policies, err := policy.RenderPerKrobePolicies(c.Kprobes)
-		if err != nil {
-			return nil, fmt.Errorf("failed to render tracing policies: %w", err)
-		}
-		filenames := make([]string, 0, len(policies))
-		for filename := range policies {
-			filenames = append(filenames, filename)
-		}
-		sort.Strings(filenames)
-		for _, filename := range filenames {
-			policyYAML := policies[filename]
-			writeFiles = append(writeFiles,
-				fmt.Sprintf(`  - path: /etc/tetragon/tetragon.tp.d/%s
-    permissions: '0644'
-    content: |
-%s`, filename, cloudinit.IndentLines(string(policyYAML))))
-		}
+	policyFiles, err := c.tracingPolicyWriteFiles()
+	if err != nil {
+		return nil, err
 	}
+	writeFiles = append(writeFiles, policyFiles...)
 
 	// Build runcmd items for Tetragon installation
 	runcmd := []string{
@@ -181,4 +150,47 @@ func (c *CloudInitContributor) Contribute() (*cloudinit.Contribution, error) {
 		Runcmd:     runcmd,
 		ISOFiles:   isoFiles,
 	}, nil
+}
+
+// tracingPolicyWriteFiles returns the write_files entries for the Tetragon
+// tracing policies: the custom policy files when set, otherwise the curated
+// kprobes rendered one policy per kprobe.
+func (c *CloudInitContributor) tracingPolicyWriteFiles() ([]string, error) {
+	var files []string
+	if len(c.Policies) > 0 {
+		// Custom policy files — embed each one
+		for i, policyPath := range c.Policies {
+			policyContent, err := os.ReadFile(policyPath)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read monitor policy %s: %w", policyPath, err)
+			}
+			files = append(files,
+				fmt.Sprintf(`  - path: /etc/tetragon/tetragon.tp.d/custom-%d.yaml
+    permissions: '0644'
+    content: |
+%s`, i, cloudinit.IndentLines(string(policyContent))))
+		}
+	} else {
+		// Curated kprobes — one TracingPolicy per kprobe for isolation.
+		// Tetragon fails an entire policy if any kprobe attachment fails,
+		// so per-kprobe policies prevent one broken kprobe from blocking all others.
+		policies, err := policy.RenderPerKrobePolicies(c.Kprobes)
+		if err != nil {
+			return nil, fmt.Errorf("failed to render tracing policies: %w", err)
+		}
+		filenames := make([]string, 0, len(policies))
+		for filename := range policies {
+			filenames = append(filenames, filename)
+		}
+		sort.Strings(filenames)
+		for _, filename := range filenames {
+			policyYAML := policies[filename]
+			files = append(files,
+				fmt.Sprintf(`  - path: /etc/tetragon/tetragon.tp.d/%s
+    permissions: '0644'
+    content: |
+%s`, filename, cloudinit.IndentLines(string(policyYAML))))
+		}
+	}
+	return files, nil
 }

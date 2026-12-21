@@ -641,22 +641,33 @@ func (h *PrivilegeHelper) Shutdown() {
 		cancel()
 	}
 
-	// Wait for the helper process to exit using the shared waitDone channel
-	// (started in waitForSocket to avoid calling cmd.Wait() twice)
-	if h.waitDone != nil {
-		select {
-		case <-h.waitDone:
-			// Process exited
-		case <-time.After(HelperShutdownTimeout):
-			// If it didn't exit, force kill (shouldn't happen)
-			if h.cmd != nil && h.cmd.Process != nil {
-				_ = h.cmd.Process.Kill()
-			}
-			<-h.waitDone
-		}
-	}
+	h.waitForExit()
 
 	h.closeResources()
+}
+
+// waitForExit waits for the spawned helper process to exit after a shutdown
+// request, force-killing it if it does not exit within HelperShutdownTimeout.
+func (h *PrivilegeHelper) waitForExit() {
+	// Wait for the helper process to exit using the shared waitDone channel
+	// (started in waitForSocket to avoid calling cmd.Wait() twice)
+	if h.waitDone == nil {
+		return
+	}
+	select {
+	case err := <-h.waitDone:
+		if err != nil {
+			logging.Debug("privilege helper exited with error", "error", err)
+		}
+	case <-time.After(HelperShutdownTimeout):
+		// If it didn't exit, force kill (shouldn't happen)
+		if h.cmd != nil && h.cmd.Process != nil {
+			_ = h.cmd.Process.Kill()
+		}
+		if err := <-h.waitDone; err != nil {
+			logging.Debug("privilege helper killed after shutdown timeout", "error", err)
+		}
+	}
 }
 
 // cleanup cleans up resources after a failed start.
@@ -666,7 +677,9 @@ func (h *PrivilegeHelper) cleanup() {
 		if h.waitDone != nil {
 			// Drain the goroutine started in waitForSocket() to avoid
 			// a concurrent cmd.Wait() call (which is not safe).
-			<-h.waitDone
+			if err := <-h.waitDone; err != nil {
+				logging.Debug("privilege helper killed during cleanup", "error", err)
+			}
 		} else {
 			_ = h.cmd.Wait()
 		}

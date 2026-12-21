@@ -427,31 +427,7 @@ func (s *Server) decideRequest(r *http.Request, connectTarget string) requestDec
 
 	if !allowed {
 		atomic.AddUint64(&s.stats.BlockedRequests, 1)
-
-		// Domain fronting: HTTPS inner Host differs from CONNECT target.
-		// Only meaningful for MITM'd requests (connectTarget != "").
-		// connectTarget is "host:port"; compare bare hosts.
-		if connectTarget != "" && !strings.EqualFold(extractHost(connectTarget), host) {
-			logging.Audit("https blocked domain fronting",
-				"action", logging.ActionHTTPBlockFronting,
-				"connect_host", connectTarget,
-				"host_header", host,
-				"url", urlString(r),
-			)
-			if logger := s.TrafficLogger(); logger != nil {
-				logger.LogBlock(host, "domain_fronting", "",
-					logging.WithMethod(r.Method), logging.WithURL(urlString(r)))
-			}
-		} else {
-			logging.Audit("http blocked",
-				"action", logging.ActionHTTPBlock,
-				"host", host,
-			)
-			if logger := s.TrafficLogger(); logger != nil {
-				logger.LogBlock(host, "not_in_allowlist", "",
-					logging.WithMethod(r.Method), logging.WithURL(urlString(r)))
-			}
-		}
+		s.logNotAllowed(r, host, connectTarget)
 		return requestDecision{forward: false, status: http.StatusForbidden, body: "Access denied\n"}
 	}
 
@@ -476,6 +452,36 @@ func (s *Server) decideRequest(r *http.Request, connectTarget string) requestDec
 		logger.LogAllow(host, "", allowOpts...)
 	}
 	return requestDecision{forward: true}
+}
+
+// logNotAllowed records a request blocked because its host is not allowlisted,
+// distinguishing domain fronting (MITM'd inner Host differs from the CONNECT
+// target) from a plain allowlist miss.
+func (s *Server) logNotAllowed(r *http.Request, host, connectTarget string) {
+	// Domain fronting: HTTPS inner Host differs from CONNECT target.
+	// Only meaningful for MITM'd requests (connectTarget != "").
+	// connectTarget is "host:port"; compare bare hosts.
+	if connectTarget != "" && !strings.EqualFold(extractHost(connectTarget), host) {
+		logging.Audit("https blocked domain fronting",
+			"action", logging.ActionHTTPBlockFronting,
+			"connect_host", connectTarget,
+			"host_header", host,
+			"url", urlString(r),
+		)
+		if logger := s.TrafficLogger(); logger != nil {
+			logger.LogBlock(host, "domain_fronting", "",
+				logging.WithMethod(r.Method), logging.WithURL(urlString(r)))
+		}
+	} else {
+		logging.Audit("http blocked",
+			"action", logging.ActionHTTPBlock,
+			"host", host,
+		)
+		if logger := s.TrafficLogger(); logger != nil {
+			logger.LogBlock(host, "not_in_allowlist", "",
+				logging.WithMethod(r.Method), logging.WithURL(urlString(r)))
+		}
+	}
 }
 
 // SetMaxConns sets the concurrent client-connection cap. n <= 0 means

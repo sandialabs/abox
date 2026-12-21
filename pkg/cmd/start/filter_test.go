@@ -110,10 +110,10 @@ func TestCheckAlreadyRunning_LivePIDNoSocket(t *testing.T) {
 	pid := cmd.Process.Pid
 	// Reap the child in the background so that, once checkAlreadyRunning kills it,
 	// it does not linger as a zombie (a zombie still answers kill(pid,0)).
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
+	waitCh := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(waitCh) }()
 	// Best-effort kill if the assertion path leaves it running; the goroutine above
-	// reaps it in all cases (waitCh is buffered, so it never leaks).
+	// reaps it in all cases (it only closes waitCh, so it never leaks).
 	defer func() { _ = cmd.Process.Kill() }()
 
 	writePID(t, pidFile, pid)
