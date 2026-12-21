@@ -37,7 +37,7 @@ Other Linux distributions with libvirt 8.0+ and QEMU 6.0+ should work.
 | pkexec | Yes* | policykit-1 | polkit | Privilege escalation |
 | sudo | Yes* | sudo | sudo | Privilege escalation (fallback) |
 | sshfs | Yes | sshfs | fuse-sshfs (EPEL on RHEL) | Mount command |
-| fusermount | Yes | fuse3 | fuse3 | Unmount command |
+| fusermount or fusermount3 | Yes | fuse3 | fuse3 | Unmount command |
 | genisoimage | Yes** | genisoimage | genisoimage (EPEL on RHEL) | Cloud-init ISO creation |
 | xorriso | Yes** | xorriso | xorriso | Cloud-init ISO creation |
 | tcpdump | No | tcpdump | tcpdump | Packet capture (tap command) |
