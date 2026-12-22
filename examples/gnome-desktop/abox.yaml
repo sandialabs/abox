@@ -13,6 +13,7 @@ provision:
   - scripts/01-gnome-xrdp-packages.sh
   - scripts/02-xrdp-config.sh
   - scripts/03-polkit-config.sh
-  - scripts/04-user-setup.sh
+  - scripts/04-desktop-proxy.sh
+  - scripts/05-user-setup.sh
 allowlist:
   - ubuntu.com

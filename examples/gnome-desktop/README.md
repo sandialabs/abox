@@ -83,6 +83,8 @@ curl https://example.com
 curl https://archive.ubuntu.com
 ```
 
+Terminal tools pick up the proxy from `/etc/environment`, but Chromium-based GUI apps (Chromium, Electron apps) read GNOME's proxy settings and trust CAs from the system's NSS. `scripts/04-desktop-proxy.sh` sets GNOME's system proxy and points NSS at the system CA store (which holds the abox CA), so these apps work through the filter too. Firefox is a snap with its own bundled NSS, so it does not see that change: import `/usr/local/share/ca-certificates/abox-proxy-ca.crt` in its certificate settings (Settings → Privacy & Security → View Certificates → Authorities) to use it. See the [Claude Desktop example](../claude-desktop/README.md#proxy-and-ca-in-the-desktop-session) for details.
+
 ## Troubleshooting
 
 ### Black screen after connecting
