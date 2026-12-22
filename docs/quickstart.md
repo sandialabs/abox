@@ -89,7 +89,7 @@ the manual `create`/`start` workflow, run `abox net filter` yourself.
 ```bash
 # Add domains the VM can access
 abox allowlist add dev github.com
-abox allowlist add dev "*.anthropic.com"
+abox allowlist add dev anthropic.com
 
 # List allowed domains
 abox allowlist list dev
@@ -129,13 +129,13 @@ In interactive mode, `abox init` offers common tool setups:
 | Feature | Suggested Domains |
 |---------|-------------------|
 | Claude Code | api.anthropic.com, platform.claude.com, claude.ai |
-| Docker | *.docker.io, registry-1.docker.io, production.cloudflare.docker.com |
+| Docker | docker.io, production.cloudflare.docker.com |
 | Node.js | deb.nodesource.com, registry.npmjs.org |
 | Go | go.dev, proxy.golang.org, sum.golang.org |
 | Rust | sh.rustup.rs, static.rust-lang.org, crates.io |
 | Python tools | pypi.org, files.pythonhosted.org |
 | Java (OpenJDK 21) | — |
-| GitHub CLI | github.com, *.githubusercontent.com, cli.github.com |
+| GitHub CLI | github.com, githubusercontent.com |
 | Dev utilities (ripgrep, fd, jq, tmux, sqlite3) | — |
 
 Selected features generate provision scripts in `scripts/` and suggest
@@ -153,8 +153,8 @@ memory: 8192
 provision:
   - provision.sh
 allowlist:
-  - "*.github.com"
-  - "*.anthropic.com"
+  - github.com
+  - anthropic.com
 ```
 
 Create a `provision.sh` (this example uses Ubuntu/Debian packages; for RHEL-based images like AlmaLinux or Rocky, use `dnf` instead of `apt-get`):

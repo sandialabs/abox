@@ -149,9 +149,8 @@ The VMware backend does not report paused VMs.
 
 2. **Add the domain:**
    ```bash
+   # Also allows all subdomains
    abox allowlist add dev domain.com
-   # Or with wildcard for all subdomains
-   abox allowlist add dev "*.domain.com"
    ```
 
 3. **Use profile mode to discover dependencies:**
@@ -471,8 +470,8 @@ abox remove --force dev && abox create dev ...
 
 3. **Add required allowlist entries first:**
    ```bash
-   abox allowlist add dev "*.ubuntu.com"
-   abox allowlist add dev "*.debian.org"
+   abox allowlist add dev ubuntu.com
+   abox allowlist add dev debian.org
    ```
 
 4. **SSH in and debug manually:**

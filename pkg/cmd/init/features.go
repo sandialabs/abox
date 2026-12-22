@@ -26,7 +26,7 @@ var features = []Feature{
 	{
 		Name:    "Docker",
 		Scripts: []string{"docker.sh"},
-		Domains: []string{"*.docker.io", "registry-1.docker.io", "production.cloudflare.docker.com"},
+		Domains: []string{"docker.io", "production.cloudflare.docker.com"},
 	},
 	{
 		Name:    "Node.js",
@@ -55,7 +55,7 @@ var features = []Feature{
 	{
 		Name:    "GitHub CLI (gh)",
 		Scripts: []string{"gh.sh"},
-		Domains: []string{"github.com", "*.githubusercontent.com", "cli.github.com"},
+		Domains: []string{"github.com", "githubusercontent.com"},
 	},
 	{
 		Name:    "Dev utilities",

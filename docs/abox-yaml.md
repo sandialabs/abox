@@ -24,7 +24,7 @@ memory: 8192
 provision:
   - provision.sh
 allowlist:
-  - "*.github.com"
+  - github.com
 ```
 
 And run a single command:
@@ -66,12 +66,12 @@ overlay: files/
 
 # Domain allowlist (shared by DNS and HTTP filters)
 allowlist:
-  - "*.github.com"
-  - "*.githubusercontent.com"
-  - "*.anthropic.com"
-  - "*.openai.com"
-  - "*.pypi.org"
-  - "*.npmjs.org"
+  - github.com
+  - githubusercontent.com
+  - anthropic.com
+  - openai.com
+  - pypi.org
+  - npmjs.org
 
 # DNS configuration
 dns:
@@ -187,7 +187,7 @@ The `allowlist` field specifies domains the VM can access (shared by DNS and HTT
 
 ```yaml
 allowlist:
-  - "*.github.com"
+  - github.com
   - "api.anthropic.com"
   - "pypi.org"
 ```
@@ -373,8 +373,8 @@ memory: 8192
 provision:
   - provision.sh
 allowlist:
-  - "*.github.com"
-  - "*.anthropic.com"
+  - github.com
+  - anthropic.com
 ```
 
 ### Custom Network
@@ -504,10 +504,10 @@ provision:
   - scripts/03-nodejs.sh
   - scripts/04-python.sh
 allowlist:
-  - "*.docker.io"
-  - "*.docker.com"
-  - "*.npmjs.org"
-  - "*.pypi.org"
+  - docker.io
+  - docker.com
+  - npmjs.org
+  - pypi.org
 ```
 
 ## Backend Overrides
