@@ -376,10 +376,10 @@ Use `--jq` to filter JSON log output with jq expressions:
 
 ```bash
 # Show only blocked DNS queries
-abox dns logs dev --jq 'select(.action == "blocked")'
+abox dns logs dev --jq 'select(.action == "block")'
 
 # Extract queried domain names
-abox dns logs dev --jq '.query'
+abox dns logs dev --jq '.domain'
 
 # Show HTTP requests to a specific domain
 abox http logs dev --jq 'select(.host | test("github"))'
