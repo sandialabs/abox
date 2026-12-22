@@ -37,11 +37,19 @@ apt-get update
 apt-get install -y git curl
 
 # Set up user-specific configuration
-sudo -u "$ABOX_USER" bash <<EOF
-cd /home/$ABOX_USER
+sudo -iu "$ABOX_USER" bash -eo pipefail <<'EOF'
 git config --global user.name "Developer"
+curl -fsSL https://example.com/install.sh | bash
 EOF
 ```
+
+To run a block of commands as the user, use `sudo -iu "$ABOX_USER" bash -eo pipefail <<'EOF'`:
+
+- `-i` starts a login shell in the user's home with their environment, including the proxy and CA settings from `/etc/profile.d`.
+- The quoted `'EOF'` passes the block through unchanged, so `$VARS` and `$(...)` expand as the user, not as root, and quotes need no escaping.
+- `-e` and `-o pipefail` stop at the first failing command, including a failed `curl` in `curl ... | bash`.
+
+Commands in the block that read standard input would consume the rest of it; give them `</dev/null`. For a single command, `sudo -iu "$ABOX_USER" <command>` is enough.
 
 **Note:** The examples below use `apt-get` (Debian/Ubuntu). For RHEL-based images like AlmaLinux, use `dnf` instead (e.g., `dnf install -y git curl`).
 
@@ -98,11 +106,11 @@ set -e
 # Install system packages as root
 apt-get install -y zsh
 
-# Configure for the user
-sudo -u "$ABOX_USER" chsh -s /usr/bin/zsh
+# Configure for the user (as root, so chsh doesn't ask for a password)
+chsh -s /usr/bin/zsh "$ABOX_USER"
 
 # Create user directories
-sudo -u "$ABOX_USER" mkdir -p "/home/$ABOX_USER/.config"
+sudo -iu "$ABOX_USER" mkdir -p .config
 ```
 
 ## Using Overlays
@@ -187,7 +195,7 @@ apt-get install -y \
     jq
 
 # Configure git for the user
-sudo -u "$ABOX_USER" git config --global init.defaultBranch main
+sudo -iu "$ABOX_USER" git config --global init.defaultBranch main
 ```
 
 ### Node.js Setup
@@ -218,11 +226,11 @@ apt-get update
 apt-get install -y \
     python3 \
     python3-pip \
-    python3-venv
+    python3-venv \
+    pipx
 
-# Install user tools
-sudo -u "$ABOX_USER" pip3 install --user pipx
-sudo -u "$ABOX_USER" /home/$ABOX_USER/.local/bin/pipx ensurepath
+# Add pipx's bin directory to the user's PATH
+sudo -iu "$ABOX_USER" pipx ensurepath
 ```
 
 ### Docker Setup
@@ -354,14 +362,16 @@ set -ex
 
 ### Permission Denied
 
-Remember scripts run as root. For user files, use `sudo -u "$ABOX_USER"`:
+Remember scripts run as root. For user files, run the commands as the user:
 
 ```bash
 # Wrong - creates file owned by root
-echo "export PATH=$PATH:/opt/bin" >> /home/$ABOX_USER/.bashrc
+echo 'export PATH=$PATH:/opt/bin' >> /home/$ABOX_USER/.bashrc
 
 # Correct - creates file owned by user
-sudo -u "$ABOX_USER" bash -c 'echo "export PATH=$PATH:/opt/bin" >> ~/.bashrc'
+sudo -iu "$ABOX_USER" bash -eo pipefail <<'EOF'
+echo 'export PATH=$PATH:/opt/bin' >> ~/.bashrc
+EOF
 ```
 
 ### SSH Connection Lost During Provisioning

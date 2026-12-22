@@ -61,7 +61,8 @@ PROXY SETUP
 TIPS
   - Start scripts with "set -e" so they exit on first failure
   - Add "set -x" for verbose debugging output
-  - Use 'sudo -u "$ABOX_USER"' for user-specific operations
+  - Run user-specific commands with 'sudo -iu "$ABOX_USER" <command>', or a
+    block with:  sudo -iu "$ABOX_USER" bash -eo pipefail <<'EOF' ... EOF
   - Scripts only run automatically on the first "abox up"; re-run with:
       abox provision <name> -s <script>
   - Split complex setups into multiple scripts for easier debugging:

@@ -1,11 +1,11 @@
 #!/bin/bash
-# Install Node.js 22.x LTS via NodeSource
+# Install Node.js 22.x LTS from NodeSource. The overlay holds NodeSource's
+# signing keys plus its apt source and dnf repo; each distro reads only its own.
 set -e
-
-curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
 
 if command -v apt-get &>/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
+    apt-get update
     apt-get install -y nodejs
 elif command -v dnf &>/dev/null; then
     dnf install -y nodejs

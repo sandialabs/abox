@@ -73,8 +73,8 @@ FULL EXAMPLE
     - ./scripts/setup.sh
   overlay: files/
   allowlist:
-    - "*.github.com"
-    - "*.anthropic.com"
+    - github.com
+    - anthropic.com
   dns:
     upstream: "1.1.1.1:53"
   http:

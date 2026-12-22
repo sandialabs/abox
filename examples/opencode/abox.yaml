@@ -7,13 +7,13 @@ cpus: 8
 memory: 8192
 disk: 40G
 base: ubuntu-24.04
-subnet: ""
 provision:
   - scripts/00-abox-setup.sh
   - scripts/01-system-packages.sh
   - scripts/10-go.sh
   - scripts/20-opencode.sh
-dns:
-  upstream: 8.8.8.8:53
 allowlist:
-  - google.com
+  # App, updates, built-in models (opencode.ai/inference) and the model
+  # catalog (models.opencode.ai, a mirror of models.dev)
+  - opencode.ai
+  # Add your model provider's API host if you use one, e.g. api.anthropic.com

@@ -1,0 +1,28 @@
+# abox instance configuration
+# See 'abox yaml' for full reference
+
+version: 1
+name: claude-desktop
+cpus: 4
+memory: 8192
+disk: 40G
+base: ubuntu-24.04
+user: ubuntu
+provision:
+  - scripts/00-abox-setup.sh
+  - scripts/01-apply-overlay.sh
+  - scripts/02-gnome-xrdp-packages.sh
+  - scripts/03-xrdp-config.sh
+  - scripts/04-polkit-config.sh
+  - scripts/05-claude-desktop.sh
+  - scripts/06-desktop-proxy.sh
+  - scripts/07-user-setup.sh
+# Claude Desktop apt signing key and repository source
+overlay: overlay
+allowlist:
+  # Ubuntu packages
+  - ubuntu.com
+  # Claude Desktop apt repository (downloads.claude.ai), app and sign-in
+  - claude.ai
+  - claudeusercontent.com
+  - anthropic.com

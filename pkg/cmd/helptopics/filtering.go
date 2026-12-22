@@ -19,8 +19,8 @@ ALLOWLIST
     ~/.local/share/abox/instances/<name>/allowlist.conf
 
   Syntax:
-    *.github.com      Allows github.com and all subdomains
-    npmjs.org          Equivalent — subdomains are always included
+    github.com        Allows github.com and all subdomains
+    *.github.com      Same thing — subdomains are always included
   Note: sibling domains are NOT matched (e.g. githubusercontent.com needs its own entry).
 
   Commands:

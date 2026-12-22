@@ -149,9 +149,8 @@ The VMware backend does not report paused VMs.
 
 2. **Add the domain:**
    ```bash
+   # Also allows all subdomains
    abox allowlist add dev domain.com
-   # Or with wildcard for all subdomains
-   abox allowlist add dev "*.domain.com"
    ```
 
 3. **Use profile mode to discover dependencies:**
@@ -471,8 +470,8 @@ abox remove --force dev && abox create dev ...
 
 3. **Add required allowlist entries first:**
    ```bash
-   abox allowlist add dev "*.ubuntu.com"
-   abox allowlist add dev "*.debian.org"
+   abox allowlist add dev ubuntu.com
+   abox allowlist add dev debian.org
    ```
 
 4. **SSH in and debug manually:**
@@ -612,10 +611,10 @@ Use `--jq` to filter JSON log output with jq expressions:
 
 ```bash
 # Show only blocked DNS queries
-abox dns logs dev --jq 'select(.action == "blocked")'
+abox dns logs dev --jq 'select(.action == "block")'
 
 # Extract just the queried domain names
-abox dns logs dev --jq '.query'
+abox dns logs dev --jq '.domain'
 
 # Show HTTP requests to a specific domain
 abox http logs dev --jq 'select(.host | test("github"))'

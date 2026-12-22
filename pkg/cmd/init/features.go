@@ -26,12 +26,19 @@ var features = []Feature{
 	{
 		Name:    "Docker",
 		Scripts: []string{"docker.sh"},
-		Domains: []string{"*.docker.io", "registry-1.docker.io", "production.cloudflare.docker.com"},
+		Domains: []string{"docker.io", "production.cloudflare.docker.com"},
 	},
 	{
 		Name:    "Node.js",
 		Scripts: []string{"nodejs.sh"},
-		Domains: []string{"deb.nodesource.com", "registry.npmjs.org"},
+		Overlay: map[string]string{
+			"usr/share/keyrings/nodesource-archive-keyring.asc": "nodesource-archive-keyring.asc",
+			"etc/apt/sources.list.d/nodesource.sources":         "nodesource.sources",
+			"etc/apt/preferences.d/nodejs":                      "nodesource-nodejs.pref",
+			"etc/pki/rpm-gpg/RPM-GPG-KEY-nodesource":            "RPM-GPG-KEY-nodesource",
+			"etc/yum.repos.d/nodesource-nodejs.repo":            "nodesource-nodejs.repo",
+		},
+		Domains: []string{"nodesource.com", "registry.npmjs.org"},
 	},
 	{
 		Name:    "Go",
@@ -41,7 +48,7 @@ var features = []Feature{
 	{
 		Name:    "Rust",
 		Scripts: []string{"rust.sh"},
-		Domains: []string{"sh.rustup.rs", "static.rust-lang.org", "crates.io"},
+		Domains: []string{"static.rust-lang.org", "crates.io"},
 	},
 	{
 		Name:    "Python tools (pip, venv)",
@@ -55,7 +62,7 @@ var features = []Feature{
 	{
 		Name:    "GitHub CLI (gh)",
 		Scripts: []string{"gh.sh"},
-		Domains: []string{"github.com", "*.githubusercontent.com", "cli.github.com"},
+		Domains: []string{"github.com", "githubusercontent.com"},
 	},
 	{
 		Name:    "Dev utilities",

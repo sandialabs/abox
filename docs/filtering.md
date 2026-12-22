@@ -236,15 +236,15 @@ Each instance runs its own httpfilter process:
 New instances have an **empty allowlist** — no domains are allowed by default. All outbound network access is blocked until you explicitly add domains:
 
 ```bash
-abox allowlist add dev "*.github.com"
+abox allowlist add dev github.com
 ```
 
 Or specify domains in your `abox.yaml`:
 
 ```yaml
 allowlist:
-  - "*.github.com"
-  - "*.pypi.org"
+  - github.com
+  - pypi.org
 ```
 
 Use `abox init` for an interactive setup that suggests common domains based on your selected features.
@@ -283,26 +283,24 @@ file against the `allowlist:` block — see
 ### Allowlist Syntax
 
 ```conf
-# Wildcard syntax (recommended for clarity)
-*.github.com
-*.pypi.org
-
-# Plain syntax (equivalent - subdomains always allowed)
+# Each entry allows the domain and all its subdomains
+github.com
+pypi.org
 npmjs.org
 
 # AI APIs
-*.anthropic.com
-*.openai.com
+anthropic.com
+openai.com
 
 # CDNs
-*.cloudflare.com
-*.amazonaws.com
+cloudflare.com
+amazonaws.com
 ```
 
 **Subdomain matching:**
-- `*.github.com` or `github.com` → allows `github.com`, `api.github.com`, `raw.github.com`
+- `github.com` → allows `github.com`, `api.github.com`, `raw.github.com`
 - Sibling domains are NOT matched: `githubusercontent.com` requires its own entry
-- Use `*.domain.com` syntax to make wildcard intent explicit
+- A leading `*.` (`*.github.com`) is accepted and means the same thing
 
 **Internationalized domains (IDN):** entries may be written in Unicode
 (`münchen.de`) or punycode (`xn--mnchen-3ya.de`); abox normalizes both to the
@@ -376,10 +374,10 @@ Use `--jq` to filter JSON log output with jq expressions:
 
 ```bash
 # Show only blocked DNS queries
-abox dns logs dev --jq 'select(.action == "blocked")'
+abox dns logs dev --jq 'select(.action == "block")'
 
 # Extract queried domain names
-abox dns logs dev --jq '.query'
+abox dns logs dev --jq '.domain'
 
 # Show HTTP requests to a specific domain
 abox http logs dev --jq 'select(.host | test("github"))'
