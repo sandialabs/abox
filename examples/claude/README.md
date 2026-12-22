@@ -14,7 +14,7 @@ abox up
 - Docker and docker-compose
 - Node.js 22 and npm
 - Python 3 with venv and pip
-- Go, Rust (rustup) and Java 21
+- Go, Rust (rustup, from the Ubuntu archive) and Java 21
 - git and gh CLI
 - Claude Code (native installer)
 

@@ -130,9 +130,9 @@ In interactive mode, `abox init` offers common tool setups:
 |---------|-------------------|
 | Claude Code | api.anthropic.com, platform.claude.com, claude.ai |
 | Docker | docker.io, production.cloudflare.docker.com |
-| Node.js | deb.nodesource.com, registry.npmjs.org |
+| Node.js | nodesource.com, registry.npmjs.org |
 | Go | go.dev, proxy.golang.org, sum.golang.org |
-| Rust | sh.rustup.rs, static.rust-lang.org, crates.io |
+| Rust | static.rust-lang.org, crates.io |
 | Python tools | pypi.org, files.pythonhosted.org |
 | Java (OpenJDK 21) | — |
 | GitHub CLI | github.com, githubusercontent.com |

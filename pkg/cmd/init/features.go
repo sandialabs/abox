@@ -31,7 +31,14 @@ var features = []Feature{
 	{
 		Name:    "Node.js",
 		Scripts: []string{"nodejs.sh"},
-		Domains: []string{"deb.nodesource.com", "registry.npmjs.org"},
+		Overlay: map[string]string{
+			"usr/share/keyrings/nodesource-archive-keyring.asc": "nodesource-archive-keyring.asc",
+			"etc/apt/sources.list.d/nodesource.sources":         "nodesource.sources",
+			"etc/apt/preferences.d/nodejs":                      "nodesource-nodejs.pref",
+			"etc/pki/rpm-gpg/RPM-GPG-KEY-nodesource":            "RPM-GPG-KEY-nodesource",
+			"etc/yum.repos.d/nodesource-nodejs.repo":            "nodesource-nodejs.repo",
+		},
+		Domains: []string{"nodesource.com", "registry.npmjs.org"},
 	},
 	{
 		Name:    "Go",
@@ -41,7 +48,7 @@ var features = []Feature{
 	{
 		Name:    "Rust",
 		Scripts: []string{"rust.sh"},
-		Domains: []string{"sh.rustup.rs", "static.rust-lang.org", "crates.io"},
+		Domains: []string{"static.rust-lang.org", "crates.io"},
 	},
 	{
 		Name:    "Python tools (pip, venv)",
