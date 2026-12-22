@@ -11,11 +11,12 @@ abox up
 
 ## What's Installed
 
-- Docker
-- Node.js and npm
+- Podman and podman-compose
+- Node.js 22 and npm
 - Python 3 with pip
+- Go, Rust (rustup) and Java 21
 - git and gh CLI
-- Claude Code (`@anthropic-ai/claude-code`)
+- Claude Code (native installer)
 
 ## Network Access
 

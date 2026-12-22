@@ -14,10 +14,5 @@ provision:
   - scripts/02-xrdp-config.sh
   - scripts/03-polkit-config.sh
   - scripts/04-user-setup.sh
-dns:
-  upstream: 8.8.8.8:53
 allowlist:
-  - archive.ubuntu.com
-  - security.ubuntu.com
-  - "*.launchpad.net"
-  - "*.ubuntu.com"
+  - ubuntu.com

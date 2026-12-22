@@ -12,10 +12,11 @@ abox up
 ## What's Installed
 
 - Docker and docker-compose
-- Node.js and npm
-- Python 3 with venv
+- Node.js 22 and npm
+- Python 3 with venv and pip
+- Go, Rust (rustup) and Java 21
 - git and gh CLI
-- Claude Code (`@anthropic-ai/claude-code`)
+- Claude Code (native installer)
 
 ## Network Access
 

@@ -116,7 +116,7 @@ abox up
 
 ### Alternative Desktop Environments
 
-For a lighter-weight desktop, modify `provision.sh` to install a different DE:
+For a lighter-weight desktop, change `scripts/01-gnome-xrdp-packages.sh` and `scripts/02-xrdp-config.sh` to install a different DE:
 
 **XFCE** (lighter):
 ```bash
