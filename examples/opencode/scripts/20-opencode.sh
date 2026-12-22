@@ -2,4 +2,6 @@
 # Install OpenCode (as $ABOX_USER)
 set -e
 
-su - "$ABOX_USER" -c 'curl -fsSL "https://opencode.ai/install" | bash'
+sudo -iu "$ABOX_USER" bash -eo pipefail <<'EOF'
+curl -fsSL https://opencode.ai/install | bash
+EOF
