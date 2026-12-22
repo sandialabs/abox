@@ -110,4 +110,41 @@ fi
 			t.Errorf("Expected overlay content to be read, got: %s", result.Stdout)
 		}
 	})
+
+	t.Run("apply overlay template", func(t *testing.T) {
+		env, inst := env.sub(t), inst.sub(t)
+		// A nested file must land at its path under /, not under /overlay/
+		applyDir := filepath.Join(tempDir, "apply-overlay")
+		target := filepath.Join(applyDir, "etc", "abox-e2e", "applied.txt")
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatalf("Failed to create overlay dir: %v", err)
+		}
+		if err := os.WriteFile(target, []byte("applied"), 0o644); err != nil {
+			t.Fatalf("Failed to write overlay file: %v", err)
+		}
+
+		// The template abox init writes, as shipped
+		applyScript, err := filepath.Abs(filepath.Join("..", "pkg", "cmd", "init", "templates", "apply-overlay.sh"))
+		if err != nil {
+			t.Fatalf("Failed to resolve apply-overlay.sh: %v", err)
+		}
+		checkPath := filepath.Join(tempDir, "check-applied.sh")
+		check := `#!/bin/bash
+echo "APPLIED=$(cat /etc/abox-e2e/applied.txt 2>/dev/null)"
+[ -e /overlay ] && echo "STRAY_OVERLAY_DIR"
+rm -rf /etc/abox-e2e
+true
+`
+		if err := os.WriteFile(checkPath, []byte(check), 0o755); err != nil {
+			t.Fatalf("Failed to write script: %v", err)
+		}
+
+		result := env.mustRun("provision", inst.name, "-s", applyScript, "-s", checkPath, "--overlay", applyDir)
+		if !strings.Contains(result.Stdout, "APPLIED=applied") {
+			t.Errorf("Expected overlay file at /etc/abox-e2e/applied.txt, got: %s", result.Stdout)
+		}
+		if strings.Contains(result.Stdout, "STRAY_OVERLAY_DIR") {
+			t.Errorf("apply-overlay.sh copied the overlay directory itself to /overlay: %s", result.Stdout)
+		}
+	})
 }
