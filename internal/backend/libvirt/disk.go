@@ -4,8 +4,11 @@ package libvirt
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -258,13 +261,18 @@ func (m *DiskManager) EnsureBaseImage(ctx context.Context, inst *config.Instance
 	// non-owner-readable or 0o644 by an older version) without touching the cache.
 	if info, err := os.Stat(storedBaseImage); err == nil {
 		if uid, _, ok := sysutil.FileOwner(info); ok && uid == os.Getuid() {
-			return chmodNoFollow(storedBaseImage, roFileMode)
+			if err := chmodNoFollow(storedBaseImage, roFileMode); err != nil {
+				return err
+			}
+			recordStoredBase(storedBaseImage)
+			return nil
 		}
-		// Foreign-owned stored base (e.g. a root-owned artifact left by an older
-		// version): we cannot chmod it, so both the base lock (LockBaseImage's
-		// os.Open) and QEMU fail with an opaque "permission denied". Self-heal by
-		// re-copying from the user cache below; if the cache is gone, surface an
-		// actionable error instead.
+		// Stored base we do not own: after any VM run it belongs to the QEMU user
+		// (see chmodIfOwned), and an older version could leave a root-owned one. We
+		// cannot chmod it, so both the base lock (LockBaseImage's os.Open) and QEMU
+		// fail with an opaque "permission denied". Self-heal by re-copying from the
+		// user cache below, which installBase only does when the cache still holds
+		// the same image; if the cache is gone, surface an actionable error instead.
 		if _, err := os.Stat(userBaseImage); err != nil {
 			return &errhint.ErrHint{
 				Err:  fmt.Errorf("stored base image %s is not owned by you and cannot be repaired", storedBaseImage),
@@ -286,14 +294,16 @@ func (m *DiskManager) EnsureBaseImage(ctx context.Context, inst *config.Instance
 		return fmt.Errorf("failed to create base images directory: %w", err)
 	}
 
-	if err := fsutil.CopyFile(userBaseImage, storedBaseImage); err != nil {
+	if err := installBase(userBaseImage, storedBaseImage); err != nil {
+		if errors.Is(err, errBaseDiffers) {
+			return &errhint.ErrHint{
+				Err: fmt.Errorf("stored base image %s is not the %s image now in the download cache, and cannot be read to keep using it", storedBaseImage, inst.Base),
+				Hint: "Instances already created from " + inst.Base + " are built on the stored image; replacing it would corrupt their disks.\n" +
+					"To keep it (new instances will use it too): `sudo chown \"$USER\" " + storedBaseImage + "`.\n" +
+					"To use the downloaded image instead, first remove the instances built on the stored one, then `rm -f " + storedBaseImage + "`.",
+			}
+		}
 		return fmt.Errorf("failed to copy base image: %w", err)
-	}
-
-	// The base is the CoW disk's read-only backing file; the QEMU group (inherited
-	// from the setgid dir) needs read.
-	if err := chmodNoFollow(storedBaseImage, roFileMode); err != nil {
-		return fmt.Errorf("failed to set base image permissions: %w", err)
 	}
 
 	logging.Debug("base image copied successfully")
@@ -404,9 +414,11 @@ func (m *DiskManager) importSnapshotDisk(ctx context.Context, src string, inst *
 	if err := qemuimg.Rebase(ctx, paths.Disk, baseImage); err != nil {
 		return fmt.Errorf("failed to rebase disk: %w", err)
 	}
-	// The base may legitimately be absent on this path; only fix its mode if present.
+	// The base may legitimately be absent on this path; only fix its mode if
+	// present, and only if we still own it (a VM run leaves it owned by the QEMU
+	// user, mode intact — see chmodIfOwned).
 	if _, err := os.Stat(baseImage); err == nil {
-		if err := chmodNoFollow(baseImage, roFileMode); err != nil {
+		if err := chmodIfOwned(baseImage, roFileMode); err != nil {
 			return fmt.Errorf("failed to set base image permissions: %w", err)
 		}
 	}
@@ -420,9 +432,147 @@ func (m *DiskManager) Export(ctx context.Context, dst string, paths *config.Path
 	if snapshot {
 		return fsutil.CopyFile(paths.Disk, dst)
 	}
+	// Flattening reads the base image the disk is layered on, which a previous
+	// VM run may have left unreadable to us.
+	if backing, err := qemuimg.BackingFile(ctx, paths.Disk); err == nil && backing != "" {
+		if err := repairUnreadableBase(backing, paths); err != nil {
+			return err
+		}
+	}
 	// Flatten: merge the CoW layer with its backing file into a standalone,
 	// compressed qcow2.
 	return qemuimg.Convert(ctx, paths.Disk, dst, true)
+}
+
+// repairUnreadableBase makes a stored base image readable by the caller again
+// when a VM run has taken it away. libvirtd's dynamic ownership chowns a
+// running VM's disks to the QEMU user and does not chown read-only ones (the
+// base) back on shutdown; the file keeps mode 0640 and the QEMU group, so a
+// caller outside that group can no longer read it. QEMU can, so starting works
+// and only reading the base ourselves (export's flatten) fails.
+//
+// The caller still owns the directory, so the file can be replaced with the
+// copy in the user's download cache, as EnsureBaseImage does for a stored base
+// it does not own. Replacing a backing file with different content would
+// corrupt every disk layered on it, so this only happens when the cached image
+// has the same size; otherwise the error says how to regain access.
+//
+// A backing file outside the instance's base store, or one that fails to open
+// for any other reason, is left to qemu-img to report.
+func repairUnreadableBase(backing string, paths *config.Paths) error {
+	if filepath.Dir(backing) != filepath.Clean(paths.BaseImages) {
+		return nil
+	}
+	f, err := os.Open(backing)
+	if err == nil {
+		return f.Close()
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		return nil
+	}
+
+	cached := filepath.Join(paths.UserBaseImages, filepath.Base(backing))
+	logging.Debug("stored base image not readable by caller; replacing it from the user cache", "path", backing)
+	err = installBase(cached, backing)
+	if errors.Is(err, errBaseDiffers) || errors.Is(err, fs.ErrNotExist) {
+		return &errhint.ErrHint{
+			Err: fmt.Errorf("base image %s is not readable: a VM run left it owned by the QEMU user", backing),
+			Hint: "Take it back with `sudo chown \"$USER\" " + backing + "`, or export with --snapshot, " +
+				"which does not read the base image.",
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("failed to restore base image %s: %w", backing, err)
+	}
+	return nil
+}
+
+// errBaseDiffers is installBase refusing to replace a stored base image with a
+// cached image that is not the same image.
+var errBaseDiffers = errors.New("the cached image differs from the stored base image")
+
+// installBase copies a base image from the user cache into the base store,
+// group-readable for QEMU, and records its digest beside it.
+//
+// When a stored image is already there, it is replaced only by the same image.
+// Disks are layered on the stored image, so different content under the same
+// name would corrupt them, and the cache can change under that name whenever
+// the user pulls again. "The same" is decided by the digest recorded when the
+// stored image was installed (see images.ReadDigestRecord), compared with the
+// digest of the bytes about to be renamed into place. A stored image without a
+// record (installed by an earlier version, or by `abox base import`) has only
+// its size to go by; that is a weaker test, and it is replaced by the record
+// the first time the image is installed or found readable.
+func installBase(cached, stored string) error {
+	accept, err := sameAsStored(cached, stored)
+	if err != nil {
+		return err
+	}
+	digest, written, err := fsutil.CopyFileChecked(cached, stored, accept)
+	if err != nil {
+		return err
+	}
+	// The base is the CoW disk's read-only backing file; the QEMU group (inherited
+	// from the setgid dir) needs read.
+	if err := chmodNoFollow(stored, roFileMode); err != nil {
+		return fmt.Errorf("failed to set base image permissions: %w", err)
+	}
+	if err := images.WriteDigestRecord(stored, digest, written); err != nil {
+		logging.Debug("could not record the stored base image's digest", "path", stored, "error", err)
+	}
+	return nil
+}
+
+// sameAsStored returns the check installBase applies to the digest of what it
+// is about to install. It accepts anything when nothing is stored yet, or when
+// the stored image has no record and the cached one has passed on size alone.
+func sameAsStored(cached, stored string) (accept func(got string) error, err error) {
+	anything := func(string) error { return nil }
+	info, err := os.Lstat(stored)
+	if err != nil {
+		return anything, nil //nolint:nilerr // nothing stored: nothing to compare with
+	}
+	if want, ok := images.ReadDigestRecord(stored); ok {
+		return func(got string) error {
+			if got != want {
+				return errBaseDiffers
+			}
+			return nil
+		}, nil
+	}
+	c, err := os.Stat(cached)
+	if err != nil {
+		return nil, err
+	}
+	if c.Size() != info.Size() {
+		return nil, errBaseDiffers
+	}
+	return anything, nil
+}
+
+// recordStoredBase writes the digest record of a stored base image that has
+// none, while the image can still be read. Best-effort: without a record the
+// image is merely compared by size if it ever has to be replaced.
+func recordStoredBase(stored string) {
+	if _, ok := images.ReadDigestRecord(stored); ok {
+		return
+	}
+	f, err := os.Open(stored)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return
+	}
+	if err := images.WriteDigestRecord(stored, hex.EncodeToString(h.Sum(nil)), info); err != nil {
+		logging.Debug("could not record the stored base image's digest", "path", stored, "error", err)
+	}
 }
 
 // Disk copying is handled by fsutil.CopyFile (reflink fast path + buffered

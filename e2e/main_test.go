@@ -12,10 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/sandialabs/abox/e2e/helperproc"
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 )
@@ -132,23 +132,9 @@ func stopSharedHelper() {
 		return
 	}
 
-	// Try graceful shutdown first
-	helperCmd.Process.Signal(syscall.SIGTERM)
-
-	// Wait for process with timeout
-	done := make(chan error, 1)
-	go func() {
-		done <- helperCmd.Wait()
-	}()
-
-	select {
-	case <-done:
-		// Process exited
-	case <-time.After(5 * time.Second):
-		// Force kill if it didn't exit
-		helperCmd.Process.Kill()
-		<-done
-	}
+	helperproc.Stop(helperCmd, helperSocket, helperToken, func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+	})
 
 	// Clean up socket
 	os.Remove(helperSocket)

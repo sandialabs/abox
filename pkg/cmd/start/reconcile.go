@@ -171,15 +171,19 @@ func reconcileForward(w, errOut io.Writer, inst *config.Instance, paths *config.
 }
 
 // warnSkippedReconcile tells the user their recorded mounts/forwards were NOT
-// re-established because the guest never became reachable over SSH — attempting
-// sshfs/ssh against an unreachable guest would hang the start. Silent when
-// there is nothing recorded.
-func warnSkippedReconcile(w io.Writer, paths *config.Paths) {
+// re-established, and why: the guest never became reachable over SSH
+// (attempting sshfs/ssh against an unreachable guest would hang the start), or
+// --no-wait meant nobody waited for it. Silent when there is nothing recorded.
+func warnSkippedReconcile(w io.Writer, paths *config.Paths, noWait bool) {
 	mounts, mErr := mountshared.GetMounts(paths.Instance)
 	forwards, fErr := fwdshared.LoadForwards(paths.Instance)
 	// An unreadable records file counts as "may have records": a spurious
 	// heads-up beats silently skipping re-establishment.
 	if mErr == nil && fErr == nil && len(mounts)+len(forwards.Forwards) == 0 {
+		return
+	}
+	if noWait {
+		fmt.Fprintln(w, "  Warning: --no-wait: recorded mounts/forwards were not re-established; run `abox start` again once the instance has booted")
 		return
 	}
 	fmt.Fprintln(w, "  Warning: instance not reachable over SSH; skipping re-establishment of recorded mounts/forwards")

@@ -125,7 +125,8 @@ The VMware backend does not report paused VMs.
    ```bash
    abox status dev | grep Bridge                       # the instance's abx-… bridge
    sudo iptables -t nat -S PREROUTING | grep -- '-i abx-'
-   sudo iptables -S | grep ABOX
+   sudo iptables -S | grep ABOX              # filter table: accepts + default-deny
+   sudo iptables -t mangle -S | grep ABOX    # mangle table: second copy of the default-deny
    ```
 
 4. **Verify allowlist has entries:**

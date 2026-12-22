@@ -2,6 +2,8 @@ package fsutil
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -132,5 +134,49 @@ func TestCopyFileMissingSource(t *testing.T) {
 	dir := t.TempDir()
 	if err := CopyFile(filepath.Join(dir, "nope"), filepath.Join(dir, "dst")); err == nil {
 		t.Fatal("CopyFile must error when the source does not exist")
+	}
+}
+
+func TestCopyFileChecked(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	if err := os.WriteFile(src, []byte("new image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("old image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("new image"))
+	wantSum := hex.EncodeToString(sum[:])
+
+	// A refused digest leaves the destination, and the directory, as they were.
+	refuse := errors.New("not the image I expected")
+	if _, _, err := CopyFileChecked(src, dst, func(got string) error {
+		if got != wantSum {
+			t.Errorf("accept got digest %s, want %s", got, wantSum)
+		}
+		return refuse
+	}); !errors.Is(err, refuse) {
+		t.Fatalf("err = %v, want the accept error", err)
+	}
+	if got, _ := os.ReadFile(dst); string(got) != "old image" {
+		t.Errorf("dst = %q after a refused copy", got)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+		t.Errorf("refused copy left a temp file behind: %v", entries)
+	}
+
+	got, written, err := CopyFileChecked(src, dst, func(string) error { return nil })
+	if err != nil || got != wantSum {
+		t.Fatalf("CopyFileChecked = %q, %v; want %q", got, err, wantSum)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != "new image" {
+		t.Errorf("dst = %q after an accepted copy", b)
+	}
+	if now, serr := os.Stat(dst); serr != nil || !now.ModTime().Equal(written.ModTime()) || now.Size() != written.Size() {
+		t.Errorf("returned file info does not describe dst: %v", serr)
+	}
+	if got, _, err := CopyFileChecked(src, dst, nil); err != nil || got != wantSum {
+		t.Errorf("CopyFileChecked(nil accept) = %q, %v", got, err)
 	}
 }

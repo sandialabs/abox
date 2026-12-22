@@ -141,7 +141,7 @@ var dependencies = []dependency{
 		name:      depFusermount,
 		required:  true,
 		usedBy:    "unmount command",
-		hint:      "install fuse or fuse3",
+		hint:      "install fuse3 (or fuse); either fusermount or fusermount3 will do",
 		linuxOnly: true,
 	},
 	{

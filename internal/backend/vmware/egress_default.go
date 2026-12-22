@@ -44,7 +44,8 @@ func (b *Backend) SetEgressProvider(p backend.EgressEnforcerProvider) {
 // guest->internet is now defense-in-depth: (1) the host-only vmnet topology has
 // no uplink/NAT, AND (2) for a vmnet interface the same enforcer installs a
 // host-side FORWARD default-deny (conntrack ESTABLISHED accept + final DROP,
-// jumped from FORWARD position 1 for `-i <vmnet>`). So even on a host with
+// jumped from FORWARD for `-i <vmnet>`, with a second copy in the mangle table
+// that rules elsewhere in FORWARD cannot pre-empt). So even on a host with
 // ip_forward=1 and a broad MASQUERADE covering the vmnet subnet (common with
 // Docker/libvirt on a dev laptop), forwarded guest traffic is dropped rather than
 // resting SOLELY on the (vnetlib-enforced but not yet host-verified) host-only
@@ -86,7 +87,7 @@ func (e *EgressController) Define(ctx context.Context, inst *config.Instance, p 
 		return err
 	}
 	if err := enf.Apply(ctx, vnet, p); err != nil {
-		return fmt.Errorf("failed to install host egress rules for %s: %w", vnet, err)
+		return egress.WrapApplyError("failed to install host egress rules for "+vnet, err)
 	}
 	// Fail closed: VMware has no unprivileged enforcement half to fall back on
 	// (no nwfilter), so confirm the rules are actually in force before the guest
@@ -130,7 +131,7 @@ func (e *EgressController) Remove(ctx context.Context, inst *config.Instance) er
 		return nil //nolint:nilerr // absent vmnet means nothing to remove, not a failure
 	}
 
-	manualCleanup := "remove leftover rules for " + vnet + " with: iptables -S | grep " + vnet
+	manualCleanup := "find leftover rules for " + vnet + " with: iptables-save | grep " + vnet + "; ip6tables-save | grep " + vnet
 	enf, err := e.Enforcer()
 	if err != nil {
 		backend.WarnEgressLeak("could not acquire egress enforcer to flush host rules; host iptables rules for the vmnet may remain",

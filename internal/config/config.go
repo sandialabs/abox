@@ -1064,14 +1064,54 @@ func validateHTTPConfig(h *HTTPConfig) error {
 // group-owned per-user storage model and cannot be managed by it: the old
 // monolithic root-owned layout directly under LibvirtImagesDir (shared across
 // users, no per-uid subdir). Such instances must be migrated with abox v0.10.x's
-// `abox migrate` first. The current default — a per-user subdir LibvirtImagesDir/<uid>, which
-// shares the LibvirtImagesDir prefix — is explicitly NOT legacy.
+// `abox migrate` first. A per-user subdir LibvirtImagesDir/<uid> shares the
+// LibvirtImagesDir prefix and is explicitly NOT legacy — the caller's own (the
+// current default) or another user's. The latter turns up when an instance
+// directory was copied from that user: it is foreign (see HasForeignNames), not
+// old, and advice to migrate or delete its disk would point at their files.
 func IsLegacyStorage(inst *Instance, paths *Paths) bool {
 	perUser := LibvirtStorageDir()
 	if inst.StorageDir == perUser || validation.PathWithin(paths.Disk, perUser) {
 		return false
 	}
+	if inPerUserStorage(inst.StorageDir) || inPerUserStorage(paths.Disk) {
+		return false
+	}
 	return inst.StorageDir == LibvirtImagesDir || validation.PathWithin(paths.Disk, LibvirtImagesDir)
+}
+
+// DiskInOtherUsersStorage reports whether the instance's disk lies in ANOTHER
+// user's per-user storage root. That is what an instance directory copied from
+// that user records, whatever its bridge naming (current or pre-v0.11): the
+// disk, and any VM using it, are theirs. Salvage commands must not read it,
+// delete it, or treat a domain that uses it as this instance's own.
+func DiskInOtherUsersStorage(inst *Instance, paths *Paths) bool {
+	own := LibvirtStorageDir()
+	foreign := func(p string) bool {
+		return inPerUserStorage(p) && p != own && !validation.PathWithin(p, own)
+	}
+	return foreign(filepath.Clean(inst.StorageDir)) || foreign(filepath.Clean(paths.Disk))
+}
+
+// inPerUserStorage reports whether path is, or lies inside, some user's
+// per-user storage root LibvirtImagesDir/<uid>. The legacy layout's own
+// entries directly under LibvirtImagesDir ("instances", "base") are never
+// all-digit, so the two cannot be confused.
+func inPerUserStorage(path string) bool {
+	rel, ok := strings.CutPrefix(filepath.Clean(path), LibvirtImagesDir+string(filepath.Separator))
+	if !ok {
+		return false
+	}
+	first, _, _ := strings.Cut(rel, string(filepath.Separator))
+	if first == "" {
+		return false
+	}
+	for _, r := range first {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // validateStorageDir rejects a storage dir that is relative or escapes via "..".

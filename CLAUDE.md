@@ -94,6 +94,7 @@ flowchart TB
 | `internal/filtercmd/` | Filter log command construction (shared by dns/http/monitor) |
 | `internal/logutil/` | Log file tailing, following, and rotation |
 | `internal/privilege/` | Privilege escalation, validation, and setuid helper |
+| `internal/iptables/` | Dedicated-chain lifecycle (build, verify, remove) used by the privilege helper |
 | `internal/monitor/` | Tetragon event streaming via virtio-serial |
 | `internal/images/` | Base image catalog and providers |
 | `internal/daemon/` | Daemon process lifecycle |

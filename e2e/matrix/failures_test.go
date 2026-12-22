@@ -94,3 +94,95 @@ func TestMatchFailureLine_IgnoresFailSpacePrefix(t *testing.T) {
 		t.Error(`"FAIL " prefix matched; go test only emits "FAIL" or "FAIL\t"`)
 	}
 }
+
+func TestClassifyCell(t *testing.T) {
+	tests := []struct {
+		name, log, wantReason string
+		want                  cellOutcome
+	}{
+		{
+			name: "only test skipped",
+			log: `Using external privilege helper
+=== RUN   TestNestedHost
+    nested_test.go:159: Base image ubuntu-20.04 not found - run 'abox base pull ubuntu-20.04' first
+--- SKIP: TestNestedHost (0.04s)
+PASS
+ok  	github.com/sandialabs/abox/e2e	0.049s
+`,
+			want:       cellSkipped,
+			wantReason: "Base image ubuntu-20.04 not found - run 'abox base pull ubuntu-20.04' first",
+		},
+		{
+			name: "a skip among passes",
+			log: `=== RUN   TestA
+    a_test.go:1: not here
+--- SKIP: TestA (0.00s)
+=== RUN   TestB
+--- PASS: TestB (1.00s)
+PASS
+`,
+		},
+		{
+			name: "skipped subtest of a passing test",
+			log: `=== RUN   TestA
+    --- SKIP: TestA/ufw (0.00s)
+--- PASS: TestA (1.00s)
+PASS
+`,
+		},
+		{
+			name: "base missing, tests that need no VM pass",
+			log: `=== RUN   TestInit
+--- PASS: TestInit (0.04s)
+=== RUN   TestDoctorExitCodes
+    doctor_test.go:21: Base image ubuntu-20.04 not found - run 'abox base pull ubuntu-20.04' first
+--- SKIP: TestDoctorExitCodes (0.00s)
+PASS
+`,
+			want:       cellSkipped,
+			wantReason: "Base image ubuntu-20.04 not found - run 'abox base pull ubuntu-20.04' first",
+		},
+		{
+			// libvirtd stopped with virsh installed: every VM test skips, and the
+			// one test that needs no VM still passes.
+			name: "host not ready, a test that needs no VM passes",
+			log: `=== RUN   TestHelperCrossUserRefusal
+--- PASS: TestHelperCrossUserRefusal (0.02s)
+=== RUN   TestLifecycle
+    helpers_test.go:565: e2e host not ready: libvirt daemon not accessible - is libvirtd running?
+--- SKIP: TestLifecycle (0.00s)
+PASS
+`,
+			want:       cellSkipped,
+			wantReason: "libvirt daemon not accessible - is libvirtd running?",
+		},
+		{
+			// The in-guest run's results are echoed indented; they are not this
+			// run's results.
+			name: "only an echoed pass",
+			log: `=== RUN   TestNestedHost
+    nested_test.go:300: --- PASS: TestInGuestHostSmoke (40.00s)
+    nested_test.go:159: not today
+--- SKIP: TestNestedHost (0.04s)
+PASS
+`,
+			want:       cellSkipped,
+			wantReason: "not today",
+		},
+		{name: "no tests", log: "PASS\nok  \tpkg\t0.01s\n", want: cellEmpty, wantReason: "no test ran"},
+		{
+			name:       "run pattern matched nothing",
+			log:        "testing: warning: no tests to run\nPASS\nok  \tpkg\t0.01s [no tests to run]\n",
+			want:       cellEmpty,
+			wantReason: "no test ran",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, reason := classifyCell(writeLog(t, tt.log), "ubuntu-20.04")
+			if got != tt.want || reason != tt.wantReason {
+				t.Errorf("classifyCell = %v, %q; want %v, %q", got, reason, tt.want, tt.wantReason)
+			}
+		})
+	}
+}

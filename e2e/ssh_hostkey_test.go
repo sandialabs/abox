@@ -17,20 +17,8 @@ import (
 // later boot. The bootcmd repair (internal/cloudinit SSHHostKeyRepairContributor)
 // must regenerate them on the next start.
 func TestSSHHostKeyRepairedAfterHardStop(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
+	requireVMHost(t)
+	_, inst := bootInstance(t)
 	// Let first boot finish (and flush a grown XFS root) before the hard stop;
 	// see RootFSWritebackContributor for the residual window this avoids.
 	inst.waitForCloudInit()

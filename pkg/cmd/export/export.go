@@ -113,6 +113,11 @@ func runExport(ctx context.Context, opts *Options, name, outputPath string) erro
 		return err
 	}
 
+	// A copied instance directory points at another user's disk: not ours to read.
+	if err := instance.RequireOwnStorage(inst, paths); err != nil {
+		return err
+	}
+
 	// Get the backend for this instance
 	factory.Ensure(&opts.Factory)
 	be, err := opts.Factory.BackendFor(name)

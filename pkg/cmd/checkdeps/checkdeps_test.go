@@ -3,6 +3,9 @@ package checkdeps
 import (
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -304,5 +307,28 @@ func containsStr(ss []string, want string) bool {
 func TestInstallHintUnknown(t *testing.T) {
 	if got := installHint("totally-unknown-tool"); got != "check your package manager" {
 		t.Errorf("installHint(unknown) = %q; want generic fallback", got)
+	}
+}
+
+// A RHEL 9+ host with fuse-sshfs has fuse3, whose unmount helper is called
+// fusermount3. That satisfies the fusermount dependency.
+func TestResolveToolFusermountAlias(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("fusermount is a Linux-only dependency")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if found, _ := resolveTool(depFusermount); found {
+		t.Fatal("fusermount reported found with an empty PATH")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "fusermount3"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	found, note := resolveTool(depFusermount)
+	if !found {
+		t.Error("fusermount3 on PATH does not satisfy the fusermount dependency")
+	}
+	if !strings.Contains(note, "fusermount3") {
+		t.Errorf("note %q does not say which binary was found", note)
 	}
 }

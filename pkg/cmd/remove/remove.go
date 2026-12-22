@@ -15,6 +15,7 @@ import (
 	"github.com/sandialabs/abox/internal/daemon"
 	"github.com/sandialabs/abox/internal/instance"
 	"github.com/sandialabs/abox/internal/logging"
+	"github.com/sandialabs/abox/internal/validation"
 	"github.com/sandialabs/abox/pkg/cmd/completion"
 	"github.com/sandialabs/abox/pkg/cmd/factory"
 	"github.com/sandialabs/abox/pkg/cmd/forward/shared"
@@ -118,7 +119,11 @@ func runRemove(ctx context.Context, opts *Options, name string) error {
 	// A pre-v0.11 VM lives under the old shared domain name, which v0.11's stop
 	// no longer manages: refuse (with the virsh shutdown command) rather than
 	// deleting the disk out from under a running QEMU.
-	if inst.IsPreV011() {
+	// A directory copied from another user records THEIR disk, so a domain using
+	// that disk is theirs too: it is neither checked nor touched, whatever the
+	// instance's bridge naming says. Only the copy is removed.
+	foreignDisk := config.DiskInOtherUsersStorage(inst, paths)
+	if inst.IsPreV011() && !foreignDisk {
 		checker, ok := be.(backend.LegacyHaltChecker)
 		if !ok {
 			return fmt.Errorf("backend %q cannot verify that pre-v0.11 instance %q is stopped", be.Name(), name)
@@ -154,6 +159,8 @@ func runRemove(ctx context.Context, opts *Options, name string) error {
 
 	stopServices(w, opts, name, inst, paths)
 	switch {
+	case foreignDisk:
+		fmt.Fprintf(w, "  Skipping host resources: the disk %s belongs to another user\n", paths.DiskDir)
 	case inst.IsPreV011():
 		// Fatal, unlike the best-effort teardown below: a domain that could not
 		// be undefined (e.g. started since the earlier halt check) still uses
@@ -175,13 +182,13 @@ func runRemove(ctx context.Context, opts *Options, name string) error {
 		return fmt.Errorf("failed to delete instance data: %w", err)
 	}
 
-	deleteDiskDirectory(ctx, opts, name, paths)
+	deleteDiskDirectory(w, inst, name, paths)
 	removeSocketFiles(paths)
 
 	if !opts.Brief {
 		fmt.Fprintf(w, "\nInstance %q removed.\n", name)
 	}
-	if inst.IsPreV011() {
+	if inst.IsPreV011() && !foreignDisk {
 		fmt.Fprint(w, legacyCleanupCommands(inst))
 	}
 
@@ -312,8 +319,16 @@ func legacyCleanupCommands(inst *config.Instance) string {
 
 // deleteDiskDirectory removes the disk directory in the backend storage location.
 // Disk storage is user-owned, so this runs unprivileged.
-func deleteDiskDirectory(_ context.Context, _ *Options, name string, paths *config.Paths) {
+//
+// A copied instance directory (HasForeignNames) also records the other user's
+// disk location. That disk is theirs and is left alone.
+func deleteDiskDirectory(w io.Writer, inst *config.Instance, name string, paths *config.Paths) {
 	if paths.DiskDir == "" {
+		return
+	}
+	if config.DiskInOtherUsersStorage(inst, paths) ||
+		(inst.HasForeignNames() && !validation.PathWithin(paths.DiskDir, config.LibvirtStorageDir())) {
+		fmt.Fprintf(w, "  Skipping disk: %s is outside your storage\n", paths.DiskDir)
 		return
 	}
 	if err := instance.RemoveDiskDir(paths); err != nil {

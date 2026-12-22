@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -25,6 +24,7 @@ import (
 	// backends_*.go files (mirroring pkg/cmd/root); the matrix needs the registry
 	// populated to enumerate backends and probe IsAvailable() per host. Keeping
 	// the libvirt (linux-only) import out of this file lets the matrix cross-compile.
+	"github.com/sandialabs/abox/e2e/helperproc"
 	"github.com/sandialabs/abox/internal/config"
 	"github.com/sandialabs/abox/internal/images"
 	"github.com/sandialabs/abox/internal/natsort"
@@ -39,6 +39,11 @@ type result struct {
 	LogFile  string
 
 	FailedTests []string // test names from "--- FAIL:" lines (failed cells only)
+
+	// Skipped is set on a cell that exited 0 without exercising the base (see
+	// classifyCell). It is reported as SKIP, not counted as passed.
+	Skipped    bool
+	SkipReason string
 }
 
 // backendOutcome records the per-backend result: either it was skipped
@@ -93,6 +98,7 @@ Examples:
 	rootCmd.Flags().BoolVar(&short, "short", false, "Smoke tests only (lifecycle + up/down)")
 	rootCmd.Flags().StringVar(&timeout, "timeout", "45m", "Per-base test timeout (passed to go test -timeout)")
 	rootCmd.Flags().StringVar(&runFilter, "run", "", "Test filter regexp (passed to go test -run)")
+	rootCmd.Flags().BoolVar(&sudoKeepalive, "sudo-keepalive", false, "Keep sudo's cached credentials alive for the whole run, so failure diagnostics can list the host firewall. Anything on this terminal can then use sudo without a password until sudo's cache expires after the run.")
 
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
@@ -191,6 +197,9 @@ func run(filterBases, backendsFlag []string, autoPull, short bool, timeout strin
 		return fmt.Errorf("failed to start privilege helper: %w", err)
 	}
 	defer helperCleanup()
+	if sudoKeepalive {
+		defer keepSudoAlive()()
+	}
 
 	// Iterate backends (outer) × bases (inner). Backends unavailable on this host
 	// are SKIPPED rather than failed, so a libvirt-only host still passes when the
@@ -216,11 +225,25 @@ func run(filterBases, backendsFlag []string, autoPull, short bool, timeout strin
 			r := runTests(backendName, base, logDir, timeout, short, runFilter, env)
 
 			if r.Passed {
+				switch outcome, reason := classifyCell(r.LogFile, base); outcome {
+				case cellSkipped:
+					r.Skipped, r.SkipReason = true, reason
+				case cellEmpty:
+					// go test exits 0 when nothing matched --run; that is not a pass.
+					r.Passed = false
+					r.FailedTests = []string{"(" + reason + "; does --run match a test?)"}
+				case cellRan:
+				}
+			}
+			switch {
+			case r.Skipped:
+				fmt.Printf("  SKIP: %s\n\n", r.SkipReason)
+			case r.Passed:
 				fmt.Printf("  PASS (%s)\n\n", formatDuration(r.Duration))
-			} else {
+			default:
 				fmt.Printf("  FAIL (%s)\n", formatDuration(r.Duration))
 				summary, scanErr := extractFailures(r.LogFile)
-				r.FailedTests = summary.FailedTests
+				r.FailedTests = append(r.FailedTests, summary.FailedTests...)
 				printFailures(r.LogFile, summary, scanErr)
 				printTail(r.LogFile, 20)
 				fmt.Println()
@@ -237,14 +260,20 @@ func run(filterBases, backendsFlag []string, autoPull, short bool, timeout strin
 	totalDuration := time.Since(startTime)
 	printReport(outcomes, logDir, totalDuration)
 
-	// Exit non-zero if any (backend, base) cell failed. Skipped backends do not
-	// fail the run.
+	// Exit non-zero if any (backend, base) cell failed. A skipped backend or cell
+	// does not fail the run, unless nothing passed at all: then the run tested
+	// nothing and must not read as a success.
+	anyPassed := false
 	for _, o := range outcomes {
 		for _, r := range o.BaseResults {
 			if !r.Passed {
 				return errors.New("some cells failed")
 			}
+			anyPassed = anyPassed || !r.Skipped
 		}
+	}
+	if !anyPassed {
+		return errors.New("no cell passed: every backend or base was skipped, so nothing was tested")
 	}
 	return nil
 }
@@ -432,6 +461,41 @@ func pullBase(aboxBin, name string) error {
 	return cmd.Run()
 }
 
+// sudoKeepalive is the --sudo-keepalive flag.
+var sudoKeepalive bool
+
+// keepSudoAlive refreshes sudo's cached credentials until the returned
+// function is called. The tests' failure diagnostics read the host firewall
+// with `sudo -n`, which on a host where sudo asks for a password works only
+// while the credentials from the helper's prompt are still cached. sudo is
+// asked once more here, in case starting the helper did not prompt.
+func keepSudoAlive() (stop func()) {
+	prime := exec.Command("sudo", "-v")
+	prime.Stdin, prime.Stdout, prime.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := prime.Run(); err != nil {
+		fmt.Printf("--sudo-keepalive: sudo -v failed (%v); host firewall diagnostics will be unavailable\n", err)
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		warned := false
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				if err := exec.Command("sudo", "-n", "-v").Run(); err != nil && !warned {
+					fmt.Printf("--sudo-keepalive: could not refresh sudo credentials: %v\n", err)
+					warned = true
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
 // startHelper starts a shared privilege helper and returns a cleanup function
 // and the environment variables to pass to subprocesses.
 func startHelper(aboxBin string) (cleanup func(), env []string, err error) {
@@ -490,15 +554,9 @@ func startHelper(aboxBin string) (cleanup func(), env []string, err error) {
 	)
 
 	cleanup = func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
+		helperproc.Stop(cmd, socket, token, func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, format+"\n", args...)
+		})
 		os.Remove(socket)
 	}
 
@@ -618,17 +676,21 @@ func printTail(path string, n int) {
 func printReport(outcomes []backendOutcome, logDir string, totalDuration time.Duration) {
 	now := time.Now().Format("2006-01-02 15:04:05")
 
-	var passed, failed, cells, skippedBackends int
+	var passed, failed, cells, skippedCells, skippedBackends int
 	for _, o := range outcomes {
 		if o.Skipped {
 			skippedBackends++
 			continue
 		}
 		for _, r := range o.BaseResults {
-			cells++
-			if r.Passed {
+			switch {
+			case r.Skipped:
+				skippedCells++
+			case r.Passed:
+				cells++
 				passed++
-			} else {
+			default:
+				cells++
 				failed++
 			}
 		}
@@ -661,10 +723,16 @@ func printReport(outcomes []backendOutcome, logDir string, totalDuration time.Du
 		fmt.Fprintf(&b, "  %-*s  %-6s  %s\n", maxBase, "BASE", "STATUS", "DURATION")
 		for _, r := range o.BaseResults {
 			status := "PASS"
-			if !r.Passed {
+			switch {
+			case r.Skipped:
+				status = "SKIP"
+			case !r.Passed:
 				status = "FAIL"
 			}
 			fmt.Fprintf(&b, "  %-*s  %-6s  %s\n", maxBase, r.Base, status, formatDuration(r.Duration))
+			if r.Skipped {
+				fmt.Fprintf(&b, "    skipped: %s\n", r.SkipReason)
+			}
 			if len(r.FailedTests) > 0 {
 				fmt.Fprintf(&b, "    failed: %s\n", strings.Join(r.FailedTests, ", "))
 			}
@@ -672,6 +740,9 @@ func printReport(outcomes []backendOutcome, logDir string, totalDuration time.Du
 	}
 
 	fmt.Fprintf(&b, "\n%d/%d cells passed, %d/%d failed", passed, cells, failed, cells)
+	if skippedCells > 0 {
+		fmt.Fprintf(&b, "; %d cell(s) skipped", skippedCells)
+	}
 	if skippedBackends > 0 {
 		fmt.Fprintf(&b, "; %d backend(s) skipped (unavailable)", skippedBackends)
 	}

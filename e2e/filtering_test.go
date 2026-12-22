@@ -12,35 +12,16 @@ import (
 	"github.com/sandialabs/abox/internal/config"
 )
 
-// TestAllowlistManagement tests adding, removing, and listing allowlist entries.
-func TestAllowlistManagement(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
+// testAllowlistManagement tests adding, removing, and listing allowlist entries.
+func testAllowlistManagement(t *testing.T, inst *testInstance) {
+	env := inst.env
 
 	t.Run("add-domain", func(t *testing.T) {
 		inst := inst.sub(t)
 		inst.allowlistAdd("github.com")
 
-		domains := inst.allowlistList()
-		found := false
-		for _, d := range domains {
-			if strings.Contains(d, "github.com") {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("github.com not found in allowlist: %v", domains)
+		if !inst.allowlistHas("github.com") {
+			t.Errorf("github.com not found in allowlist: %v", inst.allowlistList())
 		}
 	})
 
@@ -48,16 +29,8 @@ func TestAllowlistManagement(t *testing.T) {
 		inst := inst.sub(t)
 		inst.allowlistAdd("*.example.com")
 
-		domains := inst.allowlistList()
-		found := false
-		for _, d := range domains {
-			if strings.Contains(d, "example.com") {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("*.example.com not found in allowlist: %v", domains)
+		if !inst.allowlistHas("example.com") {
+			t.Errorf("*.example.com not found in allowlist: %v", inst.allowlistList())
 		}
 	})
 
@@ -65,12 +38,8 @@ func TestAllowlistManagement(t *testing.T) {
 		inst := inst.sub(t)
 		inst.allowlistRemove("github.com")
 
-		domains := inst.allowlistList()
-		for _, d := range domains {
-			if strings.Contains(d, "github.com") {
-				t.Errorf("github.com should have been removed, still found in: %v", domains)
-				break
-			}
+		if inst.allowlistHas("github.com") {
+			t.Errorf("github.com should have been removed, still found in: %v", inst.allowlistList())
 		}
 	})
 
@@ -82,23 +51,9 @@ func TestAllowlistManagement(t *testing.T) {
 	})
 }
 
-// TestDNSFilterStatus tests the DNS filter status command.
-func TestDNSFilterStatus(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	// Give the DNS filter time to start
-	time.Sleep(5 * time.Second)
+// testDNSFilterStatus tests the DNS filter status command.
+func testDNSFilterStatus(t *testing.T, inst *testInstance) {
+	env := inst.env
 
 	result := env.run("dns", "status", inst.name)
 	if !result.Success() {
@@ -111,23 +66,9 @@ func TestDNSFilterStatus(t *testing.T) {
 	}
 }
 
-// TestHTTPFilterStatus tests the HTTP filter status command.
-func TestHTTPFilterStatus(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	// Give the HTTP filter time to start
-	time.Sleep(5 * time.Second)
+// testHTTPFilterStatus tests the HTTP filter status command.
+func testHTTPFilterStatus(t *testing.T, inst *testInstance) {
+	env := inst.env
 
 	result := env.run("http", "status", inst.name)
 	if !result.Success() {
@@ -140,24 +81,13 @@ func TestHTTPFilterStatus(t *testing.T) {
 	}
 }
 
-// TestFilterCrashRecovery verifies that `abox start` self-heals when a filter
+// testFilterCrashRecovery verifies that `abox start` self-heals when a filter
 // daemon exited ungracefully (e.g. SIGKILL'd or panicked) and left its socket
 // and PID files behind. Before the fix, `abox start` checked only for socket
 // existence and reported "already running", leaving the user with no clean
 // recovery path.
-func TestFilterCrashRecovery(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
+func testFilterCrashRecovery(t *testing.T, inst *testInstance) {
+	env := inst.env
 
 	_, paths, err := config.Load(inst.name)
 	if err != nil {
@@ -200,23 +130,9 @@ func TestFilterCrashRecovery(t *testing.T) {
 	}
 }
 
-// TestNetFilterCommand tests the unified filter mode command (abox net filter).
-func TestNetFilterCommand(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	// Give filters time to start
-	time.Sleep(5 * time.Second)
+// testNetFilterCommand tests the unified filter mode command (abox net filter).
+func testNetFilterCommand(t *testing.T, inst *testInstance) {
+	env := inst.env
 
 	t.Run("get-mode", func(t *testing.T) {
 		result := env.run("net", "filter", inst.name)
@@ -251,23 +167,9 @@ func TestNetFilterCommand(t *testing.T) {
 	})
 }
 
-// TestAllowlistReload tests reloading the allowlist.
-func TestAllowlistReload(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	// Give filters time to start
-	time.Sleep(5 * time.Second)
+// testAllowlistReload tests reloading the allowlist.
+func testAllowlistReload(t *testing.T, inst *testInstance) {
+	env := inst.env
 
 	// Add a domain
 	inst.allowlistAdd("test.example.com")
@@ -284,19 +186,8 @@ func TestAllowlistReload(t *testing.T) {
 // reload or a filter restart. This regresses the reported bug where a removed
 // domain came back because remove only updated the in-memory filter.
 func TestAllowlistRemovePersists(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-	time.Sleep(5 * time.Second) // let filters come up
+	requireVMHost(t)
+	env, inst := bootInstance(t)
 
 	// Add two domains, then remove one.
 	inst.allowlistAdd("keep.example.com")
@@ -317,20 +208,11 @@ func TestAllowlistRemovePersists(t *testing.T) {
 	}
 
 	assertRemovedGone := func(t *testing.T, stage string) {
-		domains := inst.allowlistList()
-		for _, d := range domains {
-			if strings.Contains(d, "remove.example.com") {
-				t.Errorf("[%s] remove.example.com reappeared: %v", stage, domains)
-			}
+		if inst.allowlistHas("remove.example.com") {
+			t.Errorf("[%s] remove.example.com reappeared: %v", stage, inst.allowlistList())
 		}
-		foundKeep := false
-		for _, d := range domains {
-			if strings.Contains(d, "keep.example.com") {
-				foundKeep = true
-			}
-		}
-		if !foundKeep {
-			t.Errorf("[%s] keep.example.com should still be present: %v", stage, domains)
+		if !inst.allowlistHas("keep.example.com") {
+			t.Errorf("[%s] keep.example.com should still be present: %v", stage, inst.allowlistList())
 		}
 	}
 
@@ -343,38 +225,13 @@ func TestAllowlistRemovePersists(t *testing.T) {
 	// A full stop/start reloads the filters from disk from scratch; still gone.
 	inst.stop()
 	inst.start()
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not restart")
-	}
-	time.Sleep(5 * time.Second)
+	inst.mustBeReady()
 	assertRemovedGone(t, "after restart")
 }
 
-// TestDNSBlocking tests that DNS queries to non-allowlisted domains are blocked.
-func TestDNSBlocking(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
-	// Set filter to active mode
+// testDNSBlocking tests that DNS queries to non-allowlisted domains are blocked.
+func testDNSBlocking(t *testing.T, inst *testInstance) {
 	inst.setFilterMode("active")
-
-	// Clear allowlist and add only one domain
-	// Note: This is a simplified test - in reality the VM needs specific domains
-	// for apt, etc. We just test that the DNS filter is running.
 
 	t.Run("blocked-domain-returns-nxdomain", func(t *testing.T) {
 		// Try to resolve a domain not in the allowlist
@@ -403,23 +260,9 @@ func TestDNSBlocking(t *testing.T) {
 	})
 }
 
-// TestNetProfile tests the profile capture command (abox net profile).
-func TestNetProfile(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	// Give filters time to start
-	time.Sleep(5 * time.Second)
+// testNetProfile tests the profile capture command (abox net profile).
+func testNetProfile(t *testing.T, inst *testInstance) {
+	env := inst.env
 
 	t.Run("profile-show", func(t *testing.T) {
 		result := env.run("net", "profile", inst.name, "show")
@@ -450,24 +293,9 @@ func TestNetProfile(t *testing.T) {
 	})
 }
 
-// TestPassiveModeCaptures tests that passive mode captures domain requests.
-func TestPassiveModeCaptures(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
+// testPassiveModeCaptures tests that passive mode captures domain requests.
+func testPassiveModeCaptures(t *testing.T, inst *testInstance) {
+	env := inst.env
 
 	// Clear any existing profile
 	env.run("net", "profile", inst.name, "clear")
@@ -494,27 +322,9 @@ func TestPassiveModeCaptures(t *testing.T) {
 	}
 }
 
-// TestAllowlistAffectsTraffic tests that adding and removing domains from the
+// testAllowlistAffectsTraffic tests that adding and removing domains from the
 // allowlist immediately affects DNS resolution from inside the VM.
-func TestAllowlistAffectsTraffic(t *testing.T) {
-	skipIfBackendUnavailable(t)
-	skipIfNoConfiguredBaseImage(t)
-	skipInShortMode(t)
-
-	env := newTestEnv(t)
-	inst := env.newTestInstance()
-	inst.create()
-	inst.start()
-
-	if !inst.waitForRunning(60 * time.Second) {
-		t.Fatal("Instance did not start")
-	}
-
-	if !inst.waitForSSH(120 * time.Second) {
-		t.Fatal("SSH did not become available")
-	}
-
-	// Set filter to active mode
+func testAllowlistAffectsTraffic(t *testing.T, inst *testInstance) {
 	inst.setFilterMode("active")
 
 	t.Run("add-allows-resolution", func(t *testing.T) {

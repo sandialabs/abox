@@ -37,7 +37,7 @@ Other Linux distributions with libvirt 8.0+ and QEMU 6.0+ should work.
 | pkexec | Yes* | policykit-1 | polkit | Privilege escalation |
 | sudo | Yes* | sudo | sudo | Privilege escalation (fallback) |
 | sshfs | Yes | sshfs | fuse-sshfs (EPEL on RHEL) | Mount command |
-| fusermount | Yes | fuse3 | fuse3 | Unmount command |
+| fusermount or fusermount3 | Yes | fuse3 | fuse3 | Unmount command |
 | genisoimage | Yes** | genisoimage | genisoimage (EPEL on RHEL) | Cloud-init ISO creation |
 | xorriso | Yes** | xorriso | xorriso | Cloud-init ISO creation |
 | tcpdump | No | tcpdump | tcpdump | Packet capture (tap command) |
@@ -163,6 +163,15 @@ sudo usermod -aG libvirt $USER
 # Start libvirtd
 sudo systemctl enable --now libvirtd
 ```
+
+> **RHEL 10 family:** abox installs its host firewall rules with `iptables`,
+> which there needs kernel modules that a minimal or cloud install may not
+> have. If `abox start` fails with `missing kernel module?`, install
+> `kernel-modules-extra` for the running kernel
+> (`sudo dnf install kernel-modules-extra-$(uname -r)`). If that version is no
+> longer in the repositories, update both and reboot
+> (`sudo dnf install kernel kernel-modules-extra`). The AlmaLinux 10 cloud
+> image needs this.
 
 If `firewalld` is active, see [Firewall Configuration](#firewall-configuration)
 below — abox's iptables rules can conflict with it.
@@ -312,7 +321,8 @@ Debian 11 (Bullseye) and Debian 12 (Bookworm) cloud images have broken network i
 
 Abox creates isolated (host-only) bridge networks for each instance. This requires:
 - iptables for the DNS redirect (`nat` table) and the host firewall
-  (FORWARD/INPUT default-deny); the networks themselves use no NAT/uplink
+  (FORWARD/INPUT default-deny, in the `filter` and `mangle` tables, for IPv4
+  and IPv6); the networks themselves use no NAT/uplink
 - Bridge networking support in the kernel (usually built-in)
 
 ### Firewall Configuration

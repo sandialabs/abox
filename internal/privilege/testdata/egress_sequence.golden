@@ -1,0 +1,78 @@
+# Apply: iptables
+-w -t nat -A PREROUTING -i abx-CODIb2WIHz0 -p udp --dport 53 -j REDIRECT --to-port 34711
+-w -t nat -A PREROUTING -i abx-CODIb2WIHz0 -p tcp --dport 53 -j REDIRECT --to-port 34711
+-w -N ABOX-9ffb922fcc53a299
+-w -F ABOX-9ffb922fcc53a299
+-w -A ABOX-9ffb922fcc53a299 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-w -A ABOX-9ffb922fcc53a299 -p udp --dport 34711 -j ACCEPT
+-w -A ABOX-9ffb922fcc53a299 -p tcp --dport 34711 -j ACCEPT
+-w -A ABOX-9ffb922fcc53a299 -d 10.20.30.1 -p tcp --dport 45123 -j ACCEPT
+-w -A ABOX-9ffb922fcc53a299 -d 10.20.30.1 -p icmp -j ACCEPT
+-w -A ABOX-9ffb922fcc53a299 -j DROP
+-w -I INPUT 1 -i abx-CODIb2WIHz0 -j ABOX-9ffb922fcc53a299
+-w -N ABOXF-9ffb922fcc53a299
+-w -F ABOXF-9ffb922fcc53a299
+-w -A ABOXF-9ffb922fcc53a299 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-w -A ABOXF-9ffb922fcc53a299 -j DROP
+-w -I FORWARD 1 -i abx-CODIb2WIHz0 -j ABOXF-9ffb922fcc53a299
+-w -t mangle -N ABOXM-9ffb922fcc53a299
+-w -t mangle -F ABOXM-9ffb922fcc53a299
+-w -t mangle -A ABOXM-9ffb922fcc53a299 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+-w -t mangle -A ABOXM-9ffb922fcc53a299 -p udp --dport 34711 -j RETURN
+-w -t mangle -A ABOXM-9ffb922fcc53a299 -p tcp --dport 34711 -j RETURN
+-w -t mangle -A ABOXM-9ffb922fcc53a299 -d 10.20.30.1 -p tcp --dport 45123 -j RETURN
+-w -t mangle -A ABOXM-9ffb922fcc53a299 -d 10.20.30.1 -p icmp -j RETURN
+-w -t mangle -A ABOXM-9ffb922fcc53a299 -j DROP
+-w -t mangle -I INPUT 1 -i abx-CODIb2WIHz0 -j ABOXM-9ffb922fcc53a299
+-w -t mangle -N ABOXMF-9ffb922fcc53a299
+-w -t mangle -F ABOXMF-9ffb922fcc53a299
+-w -t mangle -A ABOXMF-9ffb922fcc53a299 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+-w -t mangle -A ABOXMF-9ffb922fcc53a299 -j DROP
+-w -t mangle -I FORWARD 1 -i abx-CODIb2WIHz0 -j ABOXMF-9ffb922fcc53a299
+# Apply: ip6tables
+-w -N ABOX-9ffb922fcc53a299
+-w -F ABOX-9ffb922fcc53a299
+-w -A ABOX-9ffb922fcc53a299 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-w -A ABOX-9ffb922fcc53a299 -j DROP
+-w -I INPUT 1 -i abx-CODIb2WIHz0 -j ABOX-9ffb922fcc53a299
+-w -N ABOXF-9ffb922fcc53a299
+-w -F ABOXF-9ffb922fcc53a299
+-w -A ABOXF-9ffb922fcc53a299 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-w -A ABOXF-9ffb922fcc53a299 -j DROP
+-w -I FORWARD 1 -i abx-CODIb2WIHz0 -j ABOXF-9ffb922fcc53a299
+-w -t mangle -N ABOXM-9ffb922fcc53a299
+-w -t mangle -F ABOXM-9ffb922fcc53a299
+-w -t mangle -A ABOXM-9ffb922fcc53a299 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+-w -t mangle -A ABOXM-9ffb922fcc53a299 -j DROP
+-w -t mangle -I INPUT 1 -i abx-CODIb2WIHz0 -j ABOXM-9ffb922fcc53a299
+-w -t mangle -N ABOXMF-9ffb922fcc53a299
+-w -t mangle -F ABOXMF-9ffb922fcc53a299
+-w -t mangle -A ABOXMF-9ffb922fcc53a299 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+-w -t mangle -A ABOXMF-9ffb922fcc53a299 -j DROP
+-w -t mangle -I FORWARD 1 -i abx-CODIb2WIHz0 -j ABOXMF-9ffb922fcc53a299
+# Remove: iptables
+-w -D INPUT -i abx-CODIb2WIHz0 -j ABOX-9ffb922fcc53a299
+-w -F ABOX-9ffb922fcc53a299
+-w -X ABOX-9ffb922fcc53a299
+-w -D FORWARD -i abx-CODIb2WIHz0 -j ABOXF-9ffb922fcc53a299
+-w -F ABOXF-9ffb922fcc53a299
+-w -X ABOXF-9ffb922fcc53a299
+-w -t mangle -D INPUT -i abx-CODIb2WIHz0 -j ABOXM-9ffb922fcc53a299
+-w -t mangle -F ABOXM-9ffb922fcc53a299
+-w -t mangle -X ABOXM-9ffb922fcc53a299
+-w -t mangle -D FORWARD -i abx-CODIb2WIHz0 -j ABOXMF-9ffb922fcc53a299
+-w -t mangle -F ABOXMF-9ffb922fcc53a299
+-w -t mangle -X ABOXMF-9ffb922fcc53a299
+# Remove: ip6tables
+-w -D INPUT -i abx-CODIb2WIHz0 -j ABOX-9ffb922fcc53a299
+-w -F ABOX-9ffb922fcc53a299
+-w -X ABOX-9ffb922fcc53a299
+-w -D FORWARD -i abx-CODIb2WIHz0 -j ABOXF-9ffb922fcc53a299
+-w -F ABOXF-9ffb922fcc53a299
+-w -X ABOXF-9ffb922fcc53a299
+-w -t mangle -D INPUT -i abx-CODIb2WIHz0 -j ABOXM-9ffb922fcc53a299
+-w -t mangle -F ABOXM-9ffb922fcc53a299
+-w -t mangle -X ABOXM-9ffb922fcc53a299
+-w -t mangle -D FORWARD -i abx-CODIb2WIHz0 -j ABOXMF-9ffb922fcc53a299
+-w -t mangle -F ABOXMF-9ffb922fcc53a299
+-w -t mangle -X ABOXMF-9ffb922fcc53a299

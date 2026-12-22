@@ -423,8 +423,14 @@ func TestReconcileUserResources_SecurityWarningsOnErrOut(t *testing.T) {
 func TestWarnSkippedReconcile_WritesGivenWriter(t *testing.T) {
 	_, paths, _ := reconcileEnv(t)
 	var errOut bytes.Buffer
-	warnSkippedReconcile(&errOut, paths)
+	warnSkippedReconcile(&errOut, paths, false)
 	if !strings.Contains(errOut.String(), "skipping re-establishment") {
 		t.Errorf("expected the skipped-reconcile warning, got: %q", errOut.String())
+	}
+	// With --no-wait nobody tried SSH, so the warning must not claim it failed.
+	errOut.Reset()
+	warnSkippedReconcile(&errOut, paths, true)
+	if got := errOut.String(); !strings.Contains(got, "--no-wait") || strings.Contains(got, "not reachable") {
+		t.Errorf("--no-wait warning = %q", got)
 	}
 }

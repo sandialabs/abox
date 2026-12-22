@@ -21,14 +21,17 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -88,27 +91,9 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 
-	// Find abox binary - prefer the one in the repo root
-	candidates := []string{
-		"./abox",
-		"../abox",
-		filepath.Join(os.Getenv("HOME"), ".local/bin/abox"),
-	}
-
-	var aboxPath string
-	for _, candidate := range candidates {
-		absPath, err := filepath.Abs(candidate)
-		if err != nil {
-			continue
-		}
-		if info, err := os.Stat(absPath); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			aboxPath = absPath
-			break
-		}
-	}
-
-	if aboxPath == "" {
-		t.Skip("abox binary not found - run 'go build -o abox ./cmd/abox' first")
+	aboxPath, err := findAboxBinary()
+	if err != nil {
+		t.Skip(hostNotReady + err.Error() + " - run 'go build -o abox ./cmd/abox' first")
 	}
 
 	return &testEnv{
@@ -148,21 +133,73 @@ func (e *testEnv) run(args ...string) *runResult {
 func (e *testEnv) runWithTimeout(timeout time.Duration, args ...string) *runResult {
 	e.t.Helper()
 
+	return e.runCmd(timeout, false, args...)
+}
+
+// runStamped is runWithTimeout with each line of stdout prefixed by the time
+// it arrived, for a long command where the gaps between lines matter.
+func (e *testEnv) runStamped(timeout time.Duration, args ...string) *runResult {
+	e.t.Helper()
+	return e.runCmd(timeout, true, args...)
+}
+
+// stampWriter prefixes each line written to it with the time its first byte
+// arrived.
+type stampWriter struct {
+	buf   bytes.Buffer
+	atBOL bool
+}
+
+func (w *stampWriter) Write(p []byte) (int, error) {
+	for _, c := range p {
+		if w.atBOL {
+			w.buf.WriteString(time.Now().UTC().Format("15:04:05.000 "))
+			w.atBOL = false
+		}
+		w.buf.WriteByte(c)
+		if c == '\n' {
+			w.atBOL = true
+		}
+	}
+	return len(p), nil
+}
+
+func (e *testEnv) runCmd(timeout time.Duration, stamp bool, args ...string) *runResult {
+	e.t.Helper()
+
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, e.aboxBinary, args...)
+	// Once abox has exited or been killed at the timeout, do not wait longer
+	// than this for a child it left behind that still holds the output pipes
+	// (the ssh under a killed `abox provision` kept an 8-minute timeout
+	// waiting for 21 minutes). The command is not moved to its own process
+	// group to kill such children: a background group that touches the
+	// terminal would be stopped.
+	cmd.WaitDelay = 30 * time.Second
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	stamped := &stampWriter{atBOL: true}
+	if stamp {
+		cmd.Stdout = stamped
+	}
 
 	e.t.Logf("Running: %s %s", e.aboxBinary, strings.Join(args, " "))
 
 	err := cmd.Run()
 
+	out := stdout.String()
+	if stamp {
+		out = stamped.buf.String()
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		e.t.Logf("abox %s exited, but something it started still held its output open 30s later", strings.Join(args, " "))
+	}
 	result := &runResult{
-		Stdout: stdout.String(),
+		Stdout: out,
 		Stderr: stderr.String(),
 		Err:    err,
 	}
@@ -212,11 +249,16 @@ type testInstance struct {
 	t    *testing.T
 }
 
+// uniqueTestName generates a unique instance name for tests.
+func uniqueTestName() string {
+	return fmt.Sprintf("%s%d", testInstancePrefix, time.Now().UnixNano()%1000000)
+}
+
 // newTestInstance creates a unique test instance name and registers cleanup.
 func (e *testEnv) newTestInstance() *testInstance {
 	e.t.Helper()
 
-	name := fmt.Sprintf("%s%d", testInstancePrefix, time.Now().UnixNano()%1000000)
+	name := uniqueTestName()
 
 	ti := &testInstance{
 		env:  e,
@@ -272,6 +314,61 @@ func (ti *testInstance) createWithArgs(args ...string) {
 	ti.t.Helper()
 	allArgs := append([]string{"create", ti.name}, args...)
 	ti.env.mustRunWithTimeout(longTimeout, allArgs...)
+}
+
+// requireVMHost skips a test that boots a VM where it cannot run: no usable
+// backend, no base image, or a -short run.
+func requireVMHost(t *testing.T) {
+	t.Helper()
+	skipIfBackendUnavailable(t)
+	skipIfNoConfiguredBaseImage(t)
+	skipInShortMode(t)
+}
+
+// bootInstance creates a default instance, starts it and waits until it
+// answers over SSH and its filters answer on their sockets. The instance is
+// removed when t ends. Callers skip first (requireVMHost).
+func bootInstance(t *testing.T) (*testEnv, *testInstance) {
+	t.Helper()
+	env := newTestEnv(t)
+	inst := env.newTestInstance()
+	inst.create()
+	inst.start()
+	inst.mustBeReady()
+	return env, inst
+}
+
+// mustBeReady fails the test unless the instance is running, answers over SSH
+// and both filters answer. Use it after any (re)start.
+func (ti *testInstance) mustBeReady() {
+	ti.t.Helper()
+	if !ti.waitForRunning(60 * time.Second) {
+		ti.t.Fatal("Instance did not start")
+	}
+	if !ti.waitForSSH(120 * time.Second) {
+		ti.t.Fatal("SSH did not become available")
+	}
+	ti.waitForFilters()
+}
+
+// waitForFilters fails the test unless the DNS and HTTP filters both answer a
+// status request within 30 seconds.
+func (ti *testInstance) waitForFilters() {
+	ti.t.Helper()
+	for _, filter := range []string{"dns", "http"} {
+		var r *runResult
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			r = ti.env.run(filter, "status", ti.name)
+			if r.Success() && strings.Contains(r.Stdout, "Mode:") {
+				break
+			}
+			if time.Now().After(deadline) {
+				ti.t.Fatalf("%s filter did not answer a status request: %v\n%s%s", filter, r.Err, r.Stdout, r.Stderr)
+			}
+			time.Sleep(time.Second)
+		}
+	}
 }
 
 // start starts the test instance.
@@ -441,6 +538,14 @@ func (ti *testInstance) allowlistRemove(domain string) {
 	ti.env.mustRun("allowlist", "remove", ti.name, domain)
 }
 
+// allowlistHas reports whether an allowlist entry contains domain.
+func (ti *testInstance) allowlistHas(domain string) bool {
+	ti.t.Helper()
+	return slices.ContainsFunc(ti.allowlistList(), func(d string) bool {
+		return strings.Contains(d, domain)
+	})
+}
+
 // allowlistList returns the allowlist domains.
 func (ti *testInstance) allowlistList() []string {
 	ti.t.Helper()
@@ -455,6 +560,13 @@ func (ti *testInstance) allowlistList() []string {
 	}
 	return domains
 }
+
+// hostNotReady starts the skip message of a test that cannot run because the
+// host lacks something every VM test needs. A run where that happens exercised
+// no VM, however many tests that need none passed, and the matrix reports the
+// cell as skipped by looking for this text (hostNotReadyMarker in
+// e2e/matrix/failures.go); the two strings must stay the same.
+const hostNotReady = "e2e host not ready: "
 
 // skipInShortMode skips the test in fast/smoke mode (-short flag).
 // Tests without this call are considered smoke tests and always run.
@@ -488,15 +600,15 @@ func skipIfBackendUnavailable(t *testing.T) {
 
 	name := backendUnderTest()
 	if name == "" {
-		t.Skip("no VM backend registered")
+		t.Skip(hostNotReady + "no VM backend registered")
 	}
 	if !backend.IsRegistered(name) {
-		t.Skipf("backend %q is not registered", name)
+		t.Skipf(hostNotReady+"backend %q is not registered", name)
 	}
 	// backend.Get runs the backend's own IsAvailable(); a non-nil error means the
 	// backend is registered but not usable on this host.
 	if _, err := backend.Get(name); err != nil {
-		t.Skipf("backend %q not available: %v", name, err)
+		t.Skipf(hostNotReady+"backend %q not available: %v", name, err)
 	}
 
 	// Backend-specific READINESS probe. IsAvailable() only checks that the backend's
@@ -509,7 +621,7 @@ func skipIfBackendUnavailable(t *testing.T) {
 	switch name {
 	case "libvirt":
 		if err := exec.Command("virsh", "-c", "qemu:///system", "version").Run(); err != nil {
-			t.Skip("libvirt daemon not accessible - is libvirtd running?")
+			t.Skip(hostNotReady + "libvirt daemon not accessible - is libvirtd running?")
 		}
 	}
 }
@@ -568,7 +680,7 @@ func skipIfNoSnapshotSupport(t *testing.T) {
 
 	b, err := backend.Get(backendUnderTest())
 	if err != nil {
-		t.Skipf("backend %q not available: %v", backendUnderTest(), err)
+		t.Skipf(hostNotReady+"backend %q not available: %v", backendUnderTest(), err)
 	}
 	if b.Snapshot() == nil {
 		t.Skipf("backend %q does not support snapshots", backendUnderTest())
@@ -586,7 +698,7 @@ func skipIfNoMonitorSupport(t *testing.T) {
 
 	b, err := backend.Get(backendUnderTest())
 	if err != nil {
-		t.Skipf("backend %q not available: %v", backendUnderTest(), err)
+		t.Skipf(hostNotReady+"backend %q not available: %v", backendUnderTest(), err)
 	}
 	if b.MonitorTransport() == nil {
 		t.Skipf("backend %q does not support monitoring", backendUnderTest())
@@ -610,6 +722,32 @@ func diagnoseOnFailure(t *testing.T, env *testEnv, name string) {
 			dumpInstanceDiagnostics(t, env, name)
 		}
 	})
+}
+
+// firewallDump lists the built-in chains abox hooks into, for a failure
+// message. It needs passwordless sudo; without it each listing shows the sudo
+// error instead.
+func firewallDump() string {
+	var b strings.Builder
+	for _, args := range [][]string{
+		{"iptables", "-w", "-S", "INPUT"}, {"iptables", "-w", "-S", "FORWARD"},
+		{"iptables", "-w", "-t", "mangle", "-S"},
+		{"ip6tables", "-w", "-S", "INPUT"}, {"ip6tables", "-w", "-t", "mangle", "-S"},
+		// With packet counters: which rule dropped what.
+		{"iptables-save", "-c", "-t", "mangle"}, {"iptables-save", "-c", "-t", "filter"},
+		{"conntrack", "-L", "-p", "tcp", "--dport", "22"},
+	} {
+		out, err := exec.Command("sudo", append([]string{"-n"}, args...)...).CombinedOutput()
+		if err != nil && strings.Contains(string(out), "password is required") {
+			return "not available: sudo needs a password here. Run the matrix with " +
+				"--sudo-keepalive to include the host firewall in failure output.\n"
+		}
+		fmt.Fprintf(&b, "$ %s\n%s", strings.Join(args, " "), out)
+		if err != nil {
+			fmt.Fprintf(&b, "(%v)\n", err)
+		}
+	}
+	return b.String()
 }
 
 // dumpInstanceDiagnostics logs a best-effort, backend-neutral snapshot to help debug
@@ -657,6 +795,7 @@ func dumpInstanceDiagnostics(t *testing.T, env *testEnv, name string) {
 	// `ip` exists for both libvirt and vmware on Linux, so gate on the OS, not the
 	// backend name.
 	if runtime.GOOS == "linux" {
+		t.Logf("Host firewall:\n%s", firewallDump())
 		// ARP table on bridge
 		if out, err := exec.Command("ip", "neigh", "show",
 			"dev", inst.Bridge).CombinedOutput(); err == nil {
@@ -835,6 +974,21 @@ func dnsResolved(r *runResult) bool {
 		}
 	}
 	return r.Success()
+}
+
+// freeHostPort returns a TCP port that was free on the loopback address a
+// moment ago, for a test that needs a host port of its own.
+func freeHostPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("could not find a free host port: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	if err := l.Close(); err != nil {
+		t.Fatalf("close the probe listener: %v", err)
+	}
+	return port
 }
 
 // skipIfNoSSHFS skips the test if sshfs is not available.

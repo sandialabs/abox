@@ -103,7 +103,9 @@ without libvirt's nwfilter:
    The chain permits only the DNS-filter and HTTP-proxy ports (plus gateway ICMP
    and established/related return traffic) and **drops everything else** — so the
    guest can reach the host *only* through the filtering proxies, and cannot use
-   the host as a pivot. (This default-deny chain also hardens the host under the
+   the host as a pivot. The same deny is installed again in the `mangle` table,
+   which is evaluated before the filter table, so a rule another program puts
+   above abox's jump in `INPUT` cannot let guest traffic past it. (This default-deny chain also hardens the host under the
    libvirt backend as defense-in-depth.)
 
 > **Single enforcement layer — verified fail-closed at boot.** Unlike libvirt
@@ -182,8 +184,7 @@ semantics and are marked `TODO(real-host)` in the code:
   file edit + vendor restart requires abox to run with root/sudo; routing it
   through the privilege helper is a separate workstream (`TODO` in
   `writeNetworkingFile`).
-- **Egress (`internal/privilege/egress_linux.go`):** that the position-1 jump
-  precedes pre-existing broad `INPUT` accepts, the in-chain ESTABLISHED accept
+- **Egress (`internal/privilege/egress_linux.go`):** that the in-chain ESTABLISHED accept
   preserves host→guest SSH under load, and `-N`/`-X` interaction with concurrent
   operators. (`internal/privilege/helper.go` is now only the gRPC server shell;
   the iptables FORWARD/INPUT logic lives in `egress_linux.go`.)
