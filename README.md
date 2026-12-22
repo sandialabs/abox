@@ -112,6 +112,7 @@ abox base pull ubuntu-24.04    # Or: abox base list  (to see all available image
 | [Claude Code Example](examples/claude/) | Example configuration for running Claude Code |
 | [Claude Code on AlmaLinux](examples/claude-almalinux/) | Same example on AlmaLinux 9 (RHEL-based) |
 | [GNOME Desktop Example](examples/gnome-desktop/) | Desktop environment with XRDP remote access |
+| [Claude Desktop Example](examples/claude-desktop/) | Claude Desktop in a GNOME desktop over XRDP |
 | [OpenCode Example](examples/opencode/) | Example configuration for OpenCode |
 
 For command help: `abox --help` or `abox <command> --help`

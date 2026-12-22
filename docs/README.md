@@ -44,6 +44,7 @@
 | [Claude Code](../examples/claude/) | Claude Code agent setup |
 | [Claude Code (AlmaLinux)](../examples/claude-almalinux/) | Same on RHEL-based AlmaLinux |
 | [GNOME Desktop](../examples/gnome-desktop/) | Desktop VM with XRDP remote access |
+| [Claude Desktop](../examples/claude-desktop/) | Claude Desktop in a GNOME desktop VM over XRDP |
 | [OpenCode](../examples/opencode/) | OpenCode agent setup |
 
 ## Developer Reference
